@@ -1,0 +1,16 @@
+SPDX-License-Identifier: GPL-3.0-or-later
+
+R8 wireless CarPlay port
+Copyright (C) 2026 the project contributors.
+
+This port modifies luka-dev/mib2q-carplay-rgi, licensed GPL-3.0-or-later:
+https://github.com/luka-dev/mib2q-carplay-rgi
+The firmware profile pins the upstream source revision. Original upstream
+copyright notices and licences remain applicable.
+
+Build dependencies retain their own licences. Generated SD packages include
+the upstream, FAAD2 and Opus licence texts. The upstream SCENE model/DSP source
+and its applicable notices are obtained from the pinned upstream tree.
+
+OEM firmware, authentication material, QNX SDKs and original HMI/J9 class
+libraries are not included or relicensed by this project.

@@ -1,0 +1,23 @@
+#############################################
+#
+#	Virtual Cockpit wireless CarPlay: CarPlay media in 5.1
+#	(hook audio/nvaudio_surround.c; external amplifier only)
+#
+#############################################
+screen	CarPlay_Surround  Main
+
+script
+   value    sys 1 0x0100 "/scripts/carplay_surround_status.sh"
+   label    "CarPlay surround: status"
+
+script
+   value    sys 1 0x0100 "/scripts/carplay_surround_normal.sh"
+   label    "CarPlay surround: Normal (5.1)"
+
+script
+   value    sys 1 0x0100 "/scripts/carplay_surround_intense.sh"
+   label    "CarPlay surround: Intense (5.1)"
+
+script
+   value    sys 1 0x0100 "/scripts/carplay_surround_off.sh"
+   label    "CarPlay surround: Off (stock stereo)"

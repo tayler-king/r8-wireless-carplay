@@ -1,0 +1,129 @@
+{
+  "format": 1,
+  "id": "mhi2-er-au62x-p5099-mu1340",
+  "train": "MHI2_ER_AU62x_P5099",
+  "mu": "1340",
+  "variant": "FM2-H-TNDL-EU-AU-MSS",
+  "qnx": "6.5.0",
+  "cpu": "ARMv7 EABI5 softfp",
+  "java_sources": ["java/mu1340"],
+  "hmi_jxe": {
+    "bytes": 60653771,
+    "sha256": "37bae12b33626d6f197409f0987f29363ab4ac59ed32bfed4612fff3a12501b9"
+  },
+  "hmi_launcher": {
+    "bytes": 15056,
+    "sha256": "88d142fb2dd6d79fbb72f5cc92bd63fd725d5ec6b0efb4cd6a95051f40d0943f"
+  },
+  "system_image": {
+    "bytes": 2097152,
+    "sha256": "588350d04c25732bc4f0cd2c4930622f3b2b82b9630b93ca1d8de73932496d7c"
+  },
+  "boot_anchor": "sh /etc/boot/startup.sh\n",
+  "toolchains": {
+    "c_image": "qnx65-armv7-toolchain:8.5",
+    "gcc": "8.5.0",
+    "qnx_variant": "8.5",
+    "assembler": "2.38",
+    "toolchain_source": "https://github.com/luka-dev/qnx65-armv7-toolchain",
+    "toolchain_commit": "baa45224f18ae6b13c2e9c77c6663bb8181eb6a1",
+    "java_image": "eclipse-temurin:8-jdk",
+    "java_target": "1.4",
+    "ecj": {
+      "bytes": 2440899,
+      "sha256": "9cddda75f4a1b4469e73f44e7b61a3e897d0f657df4797f9106ffe88c4eeade0",
+      "version": "4.6.1"
+    },
+    "rust_image": "qnx65-armv7-toolchain:8.5-rust",
+    "rust": "1.99.0-nightly (87e5904f5 2026-07-20)",
+    "rust_nightly": "nightly-2026-07-21",
+    "java_audit_image": "eclipse-temurin:17-jdk",
+    "vineflower": {
+      "bytes": 1633863,
+      "sha256": "1dfcfe974395734fa467ce620661c7623d05ba83670de0529b1fbd63ff548b9d",
+      "version": "1.12.0"
+    },
+    "host_image": "r8-wireless-build:1",
+    "llvm_major": "19",
+    "faad2": "2.11.1",
+    "opus": "1.5.2",
+    "asm": "9.7"
+  },
+  "files": {
+    "/mnt/system/etc/boot/boot.sh": {
+      "source": "system/etc/boot/boot.sh",
+      "bytes": 1204,
+      "sha256": "f91c0dab8f6166f4102d2edde5394ac81921201de30f3ac9c64f349621f7267f"
+    },
+    "/mnt/system/etc/eso/production/smartphone_integrator.json": {
+      "source": "system/etc/eso/production/smartphone_integrator.json",
+      "bytes": 7397,
+      "sha256": "ea6a88867b750a368a0cbdd99ca594fada00fd73809465c37559f4461cf0e3fd"
+    },
+    "/mnt/system/etc/pf.conf": {
+      "source": "system/etc/pf.conf",
+      "bytes": 10197,
+      "sha256": "d290998923a60d6862461a37008f75e54b7e9f9acf068271c90a723d20961a4b"
+    },
+    "/mnt/system/etc/pf.ecm0.conf": {
+      "source": "system/etc/pf.ecm0.conf",
+      "bytes": 10541,
+      "sha256": "de90305c6d92a4ab3f04f3c6e726e2f746cf90390681fb5edaf6d288de020f44"
+    },
+    "/mnt/system/etc/pf.mlan0.conf": {
+      "source": "system/etc/pf.mlan0.conf",
+      "bytes": 11183,
+      "sha256": "16b2e57e53cbc4d86ccc17c69cbf2105f8d590f016042481a27276da1a9f2806"
+    },
+    "/mnt/system/etc/pf.ppp0.conf": {
+      "source": "system/etc/pf.ppp0.conf",
+      "bytes": 10173,
+      "sha256": "71dcdab5df1321e312c08a540e8417b4e7b917059d26a60336ed7af2416fea5a"
+    },
+    "/mnt/app/eso/bin/apps/btstack": {
+      "source": "app/eso/bin/apps/btstack",
+      "bytes": 1846756,
+      "sha256": "e3cc41729caa0b690df408e040bb2c51d59310c27d2a735966237c4b0186d7be"
+    },
+    "/mnt/app/eso/bin/apps/smartphone_integrator": {
+      "source": "app/eso/bin/apps/smartphone_integrator",
+      "bytes": 811584,
+      "sha256": "a8d510e41e06e91ce7acfd1d2f9628609c31ffbaff8c1459a6cbd5b0f89df932"
+    },
+    "/mnt/app/eso/bin/apps/dio_manager": {
+      "source": "app/eso/bin/apps/dio_manager",
+      "bytes": 694481,
+      "sha256": "b919f7f5d1c065f9c94145973b6a4e65f8770a744637c91f5492b52c58cab014"
+    },
+    "/mnt/app/eso/lib/libairplay.so": {
+      "source": "app/eso/lib/libairplay.so",
+      "bytes": 703432,
+      "sha256": "156f6f159e11735b42125da2006ae485d42749c5c5f3b449d9274ecdd50904a2"
+    }
+  },
+  "hmi_classes": {
+    "de/audi/tghu/fwhmi/DisplayManagerMIB2High.class": "59f0a0571ba0bf6c7c0954158f85cf296477540ee63689de88ab431e8db19164",
+    "de/audi/tghu/navi/app/cluster/ClusterService.class": "a36690609fedae423cbeebf2013fd0e5fdc5edaf0a0f170cc1f9aefb8f536327",
+    "de/audi/app/terminalmode/device/TMDeviceFactory.class": "0cd246280b5d8b62ec5c99bd6c56edacfd3e68cdba8b36282ae6bd56f5d8f8b6",
+    "de/audi/tghu/connectivity/hmi/Activator.class": "ea6b5da5477dafee2caad360b8a61c97b984893e46cc82c73c4a5457f67d5afd"
+  },
+  "upstream_url": "https://github.com/luka-dev/mib2q-carplay-rgi.git",
+  "upstream_commit": "ddf0028d570cd7dfc1f7e1305734463539e8352a",
+  "port": "ports/mhi2-er-au62x-p5099-mu1340.patch",
+  "si_layout": "mu1340",
+  "si_patcher_profile": "mhi2-mu1340",
+  "si_abi": 4,
+  "si_build_args": ["--stage2", "--mu1340"],
+  "si_output": "build/si-wireless-stage2-mu1340",
+  "hook_build_args": ["--mu1340"],
+  "hook_output": "build/wireless-mu1340",
+  "java_build_script": "scripts/build_java_mu1340.sh",
+  "rgi_output": "build/java-mu1340/carplay-rgi.jar",
+  "runtime_environment": "firmware/mhi2-er-au62x-p5099-mu1340.env",
+  "display": {
+    "panel": "1440x540",
+    "full": "360,92,720,355",
+    "sport": "100,92,350,351",
+    "classic": "498,92,440,358"
+  }
+}
