@@ -1841,6 +1841,180 @@ new file mode 100644
 +
 +if __name__ == '__main__':
 +    main()
+diff --git a/hook/wireless/media.c b/hook/wireless/media.c
+--- a/hook/wireless/media.c
++++ b/hook/wireless/media.c
+@@ -476,16 +476,26 @@
+ void cp_media_teardown_request(void *session,void *request,int reason)
+ {
+     (void)reason;
+-    if(!request || !cp_wireless_audio_enabled())return;
++    int stop_screen=0;
+     pthread_mutex_lock(&media_lock);
+     struct media_session *m=find_session(session);
+-    if(m && m->streams[0].active && m->streams[0].wire_type==102){
+-        void *array=stream_array(request);long n=array?cf.count(array):0;
+-        for(long i=0;i<n;++i){void *desc=cf.at(array,i);
+-            if(number(desc,"type",NULL)==102)set_number(desc,"type",100);
+-        }
+-    }
+-    pthread_mutex_unlock(&media_lock);
++    if(m){
++        if(!request){
++            stop_screen=1;
++        } else {
++            void *array=stream_array(request);long n=array?cf.count(array):0;
++            for(long i=0;i<n;++i){
++                void *desc=cf.at(array,i);
++                int64_t type=number(desc,"type",NULL);
++                if(type==110)stop_screen=1;
++                if(type==102 && cp_wireless_audio_enabled() &&
++                   m->streams[0].active && m->streams[0].wire_type==102)
++                    set_number(desc,"type",100);
++            }
++        }
++    }
++    pthread_mutex_unlock(&media_lock);
++    if(stop_screen)(void)cp_media_shutdown_screen(session);
+ }
+ static void destroy_mh_controls(cp_mainhigh_control **list, unsigned count)
+ {
+@@ -630,7 +640,9 @@
+  * processing, decoder selection, and render callbacks. No TCP proxy/thread. */
+ typedef int (*net_read_fn)(void *,size_t,size_t,void *,size_t *,int,int);
+ struct screen_reader {
++    void *session;
+     void *net;net_read_fn real;
++    int sock_fd;
+     uint8_t key[32],aad[128];uint64_t nonce;
+     size_t body;int encrypted;
+     uint64_t win_start_ns, last_frame_ns;
+@@ -650,12 +662,46 @@
+  * per-read lookup must not wait behind media_lock's audio decode/encode/send.
+  * Registration/removal lock order is media_lock -> screen_readers_lock. */
+ static pthread_mutex_t screen_readers_lock = PTHREAD_MUTEX_INITIALIZER;
+-static struct media_stream *screen_stream(void *screen)
++static struct media_session *screen_session(void *screen)
+ {
+     unsigned i;
+     for(i=0;i<SESSIONS;++i)if(sessions[i].owner && sessions[i].streams[2].active &&
+-        cp210_ptr(sessions[i].session,S_SCREEN)==screen)return &sessions[i].streams[2];
++        cp210_ptr(sessions[i].session,S_SCREEN)==screen)return &sessions[i];
+     return NULL;
++}
++static struct media_stream *screen_stream(void *screen)
++{
++    struct media_session *session=screen_session(screen);
++    return session?&session->streams[2]:NULL;
++}
++int cp_media_shutdown_screen(void *session)
++{
++    struct { int fd, error; } stopped[SESSIONS];
++    unsigned i,count=0;
++    if(!session)return 0;
++    pthread_mutex_lock(&screen_readers_lock);
++    for(i=0;i<SESSIONS;++i){
++        struct screen_reader *r=readers[i];
++        if(r && r->session==session && r->sock_fd>2){
++            int fd=r->sock_fd;
++            r->sock_fd=-1;
++            /* Pin the reader/fd until shutdown wakes stock ProcessFrames;
++             * never close a descriptor that stock still owns. */
++            int error=shutdown(fd,SHUT_RDWR)<0?errno:0;
++            stopped[count].fd=fd;
++            stopped[count++].error=error;
++        }
++    }
++    pthread_mutex_unlock(&screen_readers_lock);
++    for(i=0;i<count;++i){
++        if(stopped[i].error && stopped[i].error!=ENOTCONN)
++            LOG_WARN(LOG_MODULE,"wireless screen 110 shutdown failed fd=%d errno=%d",
++                     stopped[i].fd,stopped[i].error);
++        else
++            LOG_WARN(LOG_MODULE,"wireless screen 110 socket released fd=%d%s",
++                     stopped[i].fd,stopped[i].error?" (already disconnected)":"");
++    }
++    return (int)count;
+ }
+ static int screen_read(void *net,size_t min,size_t max,void *buffer,size_t *length,int flags,int timeout)
+ {
+@@ -746,34 +792,35 @@
+     if(!libc.screen_process)return kUnsupportedErr;
+     memset(&r,0,sizeof(r));
+     pthread_mutex_lock(&media_lock);
+-    struct media_stream *stream=screen_stream(screen);
++    struct media_session *owner=screen_session(screen);
++    struct media_stream *stream=owner?&owner->streams[2]:NULL;
+     if(!stream){pthread_mutex_unlock(&media_lock);return libc.screen_process(screen,net,timeout);}
+     if(stream->failed){pthread_mutex_unlock(&media_lock);return kAuthenticationErr;}
++    int sock_fd=(net && cp210_get(net,NET_MAGIC)==NET_MAGIC_VALUE)?(int)cp210_get(net,NET_FD):-1;
+     pthread_mutex_lock(&screen_readers_lock);
+     for(i=0;i<SESSIONS;++i)if(!readers[i])break;
+     if(i==SESSIONS){
+         pthread_mutex_unlock(&screen_readers_lock);
+         pthread_mutex_unlock(&media_lock);return kStateErr;
+     }
++    r.session=owner->session;
+     r.net=net;r.real=(net_read_fn)cp210_ptr(net,NET_READ);
++    r.sock_fd=sock_fd>2?sock_fd:-1;
+     memcpy(r.key,stream->read_key,32);r.nonce=stream->receive_nonce;
+     readers[i]=&r;cp210_set(net,NET_READ,(uint32_t)(uintptr_t)screen_read);
+     pthread_mutex_unlock(&screen_readers_lock);
+     pthread_mutex_unlock(&media_lock);
+-    if(net && cp210_get(net,NET_MAGIC)==NET_MAGIC_VALUE) {
+-        int sock_fd=(int)cp210_get(net,NET_FD);
+-        if(sock_fd>2) {
+-            int cur_rcvbuf=0;
+-            socklen_t len=sizeof(cur_rcvbuf);
+-            if(getsockopt(sock_fd,SOL_SOCKET,SO_RCVBUF,&cur_rcvbuf,&len)==0 &&
+-               cur_rcvbuf<SCREEN_RCVBUF_BYTES) {
+-                int want_rcvbuf=SCREEN_RCVBUF_BYTES;
+-                (void)setsockopt(sock_fd,SOL_SOCKET,SO_RCVBUF,&want_rcvbuf,sizeof(want_rcvbuf));
+-                len=sizeof(cur_rcvbuf);
+-                (void)getsockopt(sock_fd,SOL_SOCKET,SO_RCVBUF,&cur_rcvbuf,&len);
+-            }
+-            LOG_INFO(LOG_MODULE,"110 screen socket fd=%d rcvbuf=%d",sock_fd,cur_rcvbuf);
+-        }
++    if(sock_fd>2) {
++        int cur_rcvbuf=0;
++        socklen_t len=sizeof(cur_rcvbuf);
++        if(getsockopt(sock_fd,SOL_SOCKET,SO_RCVBUF,&cur_rcvbuf,&len)==0 &&
++           cur_rcvbuf<SCREEN_RCVBUF_BYTES) {
++            int want_rcvbuf=SCREEN_RCVBUF_BYTES;
++            (void)setsockopt(sock_fd,SOL_SOCKET,SO_RCVBUF,&want_rcvbuf,sizeof(want_rcvbuf));
++            len=sizeof(cur_rcvbuf);
++            (void)getsockopt(sock_fd,SOL_SOCKET,SO_RCVBUF,&cur_rcvbuf,&len);
++        }
++        LOG_INFO(LOG_MODULE,"110 screen socket fd=%d rcvbuf=%d",sock_fd,cur_rcvbuf);
+     }
+     result=libc.screen_process(screen,net,timeout);
+     pthread_mutex_lock(&media_lock);
+diff --git a/hook/wireless/media.h b/hook/wireless/media.h
+--- a/hook/wireless/media.h
++++ b/hook/wireless/media.h
+@@ -16,6 +16,7 @@
+ void cp_media_setup_response(hook_setup_ctx_t *setup);
+ void cp_media_teardown_request(void *session,void *request,int reason);
+ void cp_media_teardown(void *session, void *request, int reason);
++int cp_media_shutdown_screen(void *session);
+ void cp_media_forget(void *owner);
+ int cp_media_event_read(int fd, void *message, int *result);
+ int cp_media_event_write(int fd, struct iovec **vectors, int *count, int *result);
+diff --git a/hook/wireless/wireless_hook.c b/hook/wireless/wireless_hook.c
+--- a/hook/wireless/wireless_hook.c
++++ b/hook/wireless/wireless_hook.c
+@@ -138,9 +138,10 @@
+                  * activity, 564=accepted timing responses, 612=correlated
+                  * responses rejected only for clock-sync RTT (>70 ms). The finalizer
+                  * and ASI notification stay entirely native. */
+-                LOG_WARN(LOG_MODULE,"wireless peer deadline expired (%s); closing its control socket",
++                LOG_WARN(LOG_MODULE,"wireless peer deadline expired (%s); closing control and screen sockets",
+                          started?"silent 10s":"SETUP without RECORD 30s");
+                 (void)shutdown(c->fd,SHUT_RDWR);
++                (void)cp_media_shutdown_screen(session);
+             }
+         }
+         op->result=(int)(flags | (session_seen?4:0));
 diff --git a/java_patch_mu1340/src/com/luka/carplay/bus/CarplayBus.java b/java_patch_mu1340/src/com/luka/carplay/bus/CarplayBus.java
 new file mode 100644
 --- /dev/null
@@ -5780,6 +5954,49 @@ diff --git a/wireless/daemon/src/mfi.rs b/wireless/daemon/src/mfi.rs
 @@ -96 +98 @@
 -        if challenge.len() != DIGEST_SIZE {
 +        if !DIGEST_SIZES.contains(&challenge.len()) {
+diff --git a/wireless/daemon/vendor/iap2-csm/src/messages/identification.rs b/wireless/daemon/vendor/iap2-csm/src/messages/identification.rs
+--- a/wireless/daemon/vendor/iap2-csm/src/messages/identification.rs
++++ b/wireless/daemon/vendor/iap2-csm/src/messages/identification.rs
+@@ -36,8 +36,10 @@
+     }
+ }
+ 
+-// Transport components emit their base params (id, name, iap2 flag) twice: as ids 0-2 and
+-// again in the 3-5 range, with subclass params overriding single ids in that range.
++// Transport components emit base params (0: id, 1: name, 2: supports_iap2_connection)
++// followed by only their declared subclass params. Never emit unassigned slots in 3..=5:
++// on iOS 27+, sub-param 5 (void) on WirelessCarPlayTransportComponent and
++// USBHostTransportComponent is SupportsThemeAssets (CarPlay Ultra).
+ macro_rules! transport_component {
+     (
+         $name:ident {
+@@ -57,7 +59,7 @@
+                 csm_field_encode!(out, 0, self.id, u16);
+                 csm_field_encode!(out, 1, self.name, str);
+                 csm_field_encode!(out, 2, self.supports_iap2_connection, flag);
+-                transport_component!(@second out, self, { $( $pid => $f: [$($k)+] ),* });
++                $( csm_field_encode!(out, $pid, self.$f, $($k)+); )*
+             }
+ 
+             fn decode_params(params: &[(u16, &[u8])]) -> Result<Self, Error> {
+@@ -69,17 +71,6 @@
+                     $( $f: csm_field_decode!(
+                         params, $pid, stringify!($name), stringify!($f), $($k)+)?, )*
+                 })
+-            }
+-        }
+-    };
+-    (@second $out:ident, $self:ident, { $( $pid:literal => $f:ident: [$($k:tt)+] ),* }) => {
+-        for slot in 3u16..=5 {
+-            #[allow(unreachable_patterns)]
+-            match slot {
+-                $( $pid => csm_field_encode!($out, $pid, $self.$f, $($k)+), )*
+-                3 => csm_field_encode!($out, 3, $self.id, u16),
+-                4 => csm_field_encode!($out, 4, $self.name, str),
+-                _ => csm_field_encode!($out, 5, $self.supports_iap2_connection, flag),
+             }
+         }
+     };
 diff --git a/wireless/graft/build_universal_blob.py b/wireless/graft/build_universal_blob.py
 --- a/wireless/graft/build_universal_blob.py
 +++ b/wireless/graft/build_universal_blob.py
@@ -5821,31 +6038,75 @@ diff --git a/wireless/integration/build_owner_offline.py b/wireless/integration/
 diff --git a/wireless/integration/rc_local_manage.sh b/wireless/integration/rc_local_manage.sh
 --- a/wireless/integration/rc_local_manage.sh
 +++ b/wireless/integration/rc_local_manage.sh
-@@ -20,0 +21,4 @@
+@@ -18,6 +18,10 @@
+ LEGACY_BEGIN_MARK="# >>> mhi2q-wireless-carplay-autostart >>>"
+ LEGACY_END_MARK="# <<< mhi2q-wireless-carplay-autostart <<<"
+ BOOT_HOOK='[ -x /mnt/app/root/rc.local ] && on -p 10 /mnt/app/root/rc.local &'
 +# The hook follows the line that starts the system: `... startup.sh &` (MHI2Q) or, on units
 +# whose boot.sh ends by running it in the foreground until every service is launched (MHI2
 +# MU1340), the line `sh /etc/boot/startup.sh` itself.
 +FOREGROUND_ANCHOR='sh /etc/boot/startup.sh'
-@@ -110 +114 @@
+ 
+ case "$ACTION" in
+     install|rollback|check|preflight) ;;
+@@ -40,12 +44,9 @@
+ emit_block() {
+     cat <<'BLOCK'
+ # >>> wireless-carplay-autostart >>>
+-# Wireless CarPlay SI-owned bootstrap + mDNS + PF reload (single-instance via wireless_runtime)
++# Wireless CarPlay SI-owned bootstrap + mDNS (single-instance via wireless_runtime)
+ if [ -x /mnt/app/root/hooks/wireless_si_runtime.sh ]; then
+     _CP_LOG=${LOG:-/tmp/rc.local.log}
+-    if [ -x /mnt/app/root/hooks/pf_reload_wireless.sh ]; then
+-        /bin/sh /mnt/app/root/hooks/pf_reload_wireless.sh >> "$_CP_LOG" 2>&1
+-    fi
+     if type respawn >/dev/null 2>&1; then
+         respawn /bin/sh /mnt/app/root/hooks/wireless_si_runtime.sh
+     else
+@@ -107,7 +108,7 @@
+             exit 1
+         }
+         if ! boot_has_rc_local; then
 -            grep -Fq 'startup.sh &' "$BOOT_PATH" || {
 +            grep -Fq 'startup.sh &' "$BOOT_PATH" || grep -Fxq "$FOREGROUND_ANCHOR" "$BOOT_PATH" || {
-@@ -149 +153,3 @@
+                 echo "rc_local_manage: cannot find startup.sh anchor in $BOOT_PATH" >&2
+                 exit 1
+             }
+@@ -146,9 +147,13 @@
+         echo "rc_local_manage: failed to back up $BOOT_PATH" >&2
+         return 1
+     }
 -    awk -v hook="$BOOT_HOOK" '
 +    _anchor=background
 +    grep -Fq 'startup.sh &' "$BOOT_PATH" || _anchor=foreground
 +    awk -v hook="$BOOT_HOOK" -v anchor="$_anchor" -v line="$FOREGROUND_ANCHOR" '
-@@ -151 +157,3 @@
+         { print }
 -        !inserted && /startup\.sh &/ { print hook; inserted = 1 }
 +        !inserted && ((anchor == "background" && /startup\.sh &/) || (anchor == "foreground" && $0 == line)) {
 +            print hook; inserted = 1
 +        }
-@@ -209 +217 @@
+         END { if (!inserted) exit 42 }
+     ' "$BOOT_PATH" > "$BOOT_TMP" || {
+         echo "rc_local_manage: cannot insert boot hook into $BOOT_PATH (missing startup.sh & anchor or write error)" >&2
+@@ -206,7 +211,7 @@
+             ' "$CLEAN" > "$TMP"
+         else
+             cat "$CLEAN" > "$TMP"
 -            printf '\n' >> "$TMP"
 +            echo >> "$TMP"
-@@ -226 +234,2 @@
+             emit_block >> "$TMP"
+         fi
+         rm -f "$CLEAN"
+@@ -223,7 +228,8 @@
+ 
+ SCAFFOLD
+         emit_block >> "$TMP"
 -        printf '\necho "rc.local: done" >> "$LOG"\n' >> "$TMP"
 +        # No printf: MHI2 MU1340's shell has neither the builtin nor the command.
 +        { echo; echo 'echo "rc.local: done" >> "$LOG"'; } >> "$TMP"
+         rm -f "$BACKUP"
+         : > "$CREATED_MARK"
+     fi
 diff --git a/wireless/integration/wireless_autoconf.c b/wireless/integration/wireless_autoconf.c
 --- a/wireless/integration/wireless_autoconf.c
 +++ b/wireless/integration/wireless_autoconf.c

@@ -9,6 +9,10 @@ then CarPlay uses the built-in Wi-Fi hotspot and factory receiver. Wired CarPlay
 remains available. Includes cockpit navigation-map/route-guidance integration
 and optional surround upmix for the factory external amplifier.
 
+The pinned port includes selected transport-identification and screen-teardown
+backports. Wireless autostart leaves the initial firewall load to the factory
+boot sequence.
+
 ## Target and build
 
 Initial target: **MHI2_ER_AU62x_P5099 / MU1340**, European MSS R8, QNX 6.5,
