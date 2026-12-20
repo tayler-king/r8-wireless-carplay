@@ -102,6 +102,8 @@
     }
   },
   "hmi_classes": {
+    "de/audi/app/data/core/online/ApplicationErrorHandlerHotspot.class": "829406f77a02705fbe3fbbd76a2fbec7a26729b9297a80e1692d4696d147a11b",
+    "de/esolutions/hmi/widgets/audi/evo/widgets/SharedTextureController.class": "35cdf6ca55708e0032a2a96309033049d2ccc72fe73dcd9ba3ff6adb32c75ef3",
     "de/audi/tghu/fwhmi/DisplayManagerMIB2High.class": "59f0a0571ba0bf6c7c0954158f85cf296477540ee63689de88ab431e8db19164",
     "de/audi/tghu/navi/app/cluster/ClusterService.class": "a36690609fedae423cbeebf2013fd0e5fdc5edaf0a0f170cc1f9aefb8f536327",
     "de/audi/app/terminalmode/device/TMDeviceFactory.class": "0cd246280b5d8b62ec5c99bd6c56edacfd3e68cdba8b36282ae6bd56f5d8f8b6",
@@ -124,6 +126,7 @@
     "panel": "1440x540",
     "full": "360,92,720,355",
     "sport": "100,92,350,351",
-    "classic": "498,92,440,358"
+    "classic": "498,92,440,358",
+    "visibility_retry_count": 300
   }
 }

@@ -89,6 +89,7 @@ public final class ClusterMap {
     }
 
     private final Host host;
+    private static volatile boolean standingIn;
     private int base = -1;
     private int[] twinOf = new int[0]; // stock context -> CarPlay twin, or -1
     private int[] mapOf = new int[0]; // stock context -> index in MAPS of the map it shows, or -1
@@ -334,6 +335,18 @@ public final class ClusterMap {
     }
 
     /** Whether the phone's map stands in for the stock map now. */
+    public static boolean standsIn() {
+        return standingIn;
+    }
+
+    public static boolean isStockMap(int displayable) {
+        return mapIndex(displayable) >= 0;
+    }
+
+    public static boolean isStockOverlay(int displayable) {
+        return contains(OVERLAYS, displayable);
+    }
+
     public boolean active() {
         return video && !disabled && !failed;
     }
@@ -502,7 +515,7 @@ public final class ClusterMap {
             "cluster map: phone's map "
             + (on ? "on the layer" : "gone")
             + (disabled ? " (switched off)" : ""));
-        statusBar();
+        standInChanged();
         reapplyOrFail();
     }
 
@@ -513,7 +526,7 @@ public final class ClusterMap {
 
         disabled = off;
         host.log("cluster map: " + (off ? "switched off (" + SWITCH_FILE + ")" : "switched on"));
-        statusBar();
+        standInChanged();
         sendConfig();
         reapplyOrFail();
     }
@@ -529,7 +542,7 @@ public final class ClusterMap {
 
         failed = true;
         host.log("cluster map: off after " + error);
-        statusBar();
+        standInChanged();
         sendConfig();
         try {
             reapply();
@@ -539,11 +552,12 @@ public final class ClusterMap {
     }
 
     /**
-     * The stock map's status bar is off screen while the phone's map stands in ({@link
-     * MapStatusBar}).
+     * Updates the stock map's snapshots and status bar while the phone's map stands in.
      */
-    void statusBar() {
+    void standInChanged() {
         boolean hide = active();
+
+        standingIn = hide;
 
         try {
             if (MapStatusBar.setHidden(hide)) {

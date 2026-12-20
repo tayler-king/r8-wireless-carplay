@@ -9,9 +9,13 @@ then CarPlay uses the built-in Wi-Fi hotspot and factory receiver. Wired CarPlay
 remains available. Includes cockpit navigation-map/route-guidance integration
 and optional surround upmix for the factory external amplifier.
 
-The pinned port includes selected transport-identification and screen-teardown
-backports. Wireless autostart leaves the initial firewall load to the factory
-boot sequence.
+The pinned port includes selected transport-identification, screen-teardown and
+reconnect backports, retained artwork/Now Playing updates and bounded Opus voice
+packet-loss concealment. Cockpit-map integration shares the native display window
+and keeps stock map snapshots out of its transitions. The hotspot SIM popup is
+suppressed only while wireless CarPlay is installed/enabled and Car Wi-Fi Internet
+is off. Wireless autostart leaves the initial firewall load to the factory boot
+sequence.
 
 ## Target and build
 

@@ -228,6 +228,15 @@ def assemble(profile, app, system, upstream, clustermap, output):
     MASK_NET = UP / "models/scene-masknet-c/scene_masknet_c.bin"
     UNIT_PROFILE = (PATCH / profile["runtime_environment"]).read_text()
     display = profile["display"]
+    visibility_retries = display["visibility_retry_count"]
+
+    if (
+        not isinstance(visibility_retries, int)
+        or isinstance(visibility_retries, bool)
+        or visibility_retries <= 0
+    ):
+        fail("Invalid display visibility retry count in the firmware profile")
+
     ALTSCREEN_GEOMETRY = "\n".join(
         "export " + name + "=${" + name + ":-" + display[key] + "}"
         for name, key in (
@@ -236,6 +245,11 @@ def assemble(profile, app, system, upstream, clustermap, output):
             ("ALTSCREEN_SAFE_SPORT", "sport"),
             ("ALTSCREEN_SAFE_CLASSIC", "classic"),
         )
+    )
+
+    ALTSCREEN_GEOMETRY += (
+        "\nexport NVSS_VIDEO_RETRY_COUNT_TO_SET_DISPLAY_VISIBILITY="
+        "${NVSS_VIDEO_RETRY_COUNT_TO_SET_DISPLAY_VISIBILITY:-%d}" % visibility_retries
     )
 
     for unit, source in STOCK.items():

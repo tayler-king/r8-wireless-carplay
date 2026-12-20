@@ -2,7 +2,7 @@ diff --git a/altscreen_render/sink_nvss_tegra.c b/altscreen_render/sink_nvss_teg
 new file mode 100644
 --- /dev/null
 +++ b/altscreen_render/sink_nvss_tegra.c
-@@ -0,0 +1,578 @@
+@@ -0,0 +1,655 @@
 +/*
 + * altscreen_render -- MHI2 (Tegra 3, e.g. the R8's MU1340) sink.
 + *
@@ -13,18 +13,28 @@ new file mode 100644
 + * 99): decoding, scaling and composition stay the unit's own; there is no GL and no OMX here.
 + *
 + *   start()          NvSSVideoOpen(&handle, {outputDevice, 0, u8 100, u8 1, u8 layer, u32 8, 0, 0})
-+ *   configure()      NvSSVideoStreamConfigure(handle, {width, height, float fps}); GetAttribs; attributes +0x08 = 1,
-+ *                    source rect +0x0c..+0x18 = (0, 0, width, height), +0x1c..+0x28 = (width, height, 0, 0); SetAttribs
-+ *   setVisibility()  GetAttribs; +0x3c = 1, +0x3d = hidden; SetAttribs
++ *   configure()      NvSSVideoStreamConfigure(handle, {width, height, float fps}); SetAttribs with only the rectangles
++ *                    (+0x08 = 1): source +0x0c..+0x18 = (0, 0, width, height), destination +0x1c..+0x28 = (x, y, w, h)
++ *                    on the display, whose size GetAttribs reports as the default destination
++ *   setVisibility()  +0x3c = 1, +0x3d = hidden; SetAttribs (GetAttribs reports "visible" in +0x3d, the inverse)
 + *   decode()         NvSSVideoDecode(handle, {data, length, u64 timestamp, u8 flag}, timeout), again up to 3 times
 + *                    10 ms apart while it answers busy (0x80000006)
 + *   stop()           NvSSVideoClose(handle)
++ *
++ * Both instances present through the same Tegra display window (open byte 9 = window B), which only one may hold.
++ * The displaymanager shows one of the two layers at a time and tells each instance through the KD stream property
++ * 0x178c, which libnvss_video applies itself; but a fresh instance starts visible and takes the window with its first
++ * picture, and the displaymanager's initial "hidden" never reaches it.  So the layer is hidden before the first
++ * picture and shown at once only if the displaymanager already wants it; the hook in dio_manager does the same for
++ * the stock layer 59.  Each failed attempt to take the window spends one of a budget libnvss_video never refills
++ * (NVSS_VIDEO_RETRY_COUNT_TO_SET_DISPLAY_VISIBILITY, 8 by default; 300 here unless set).
 + *
 + * The stream size comes from the stream's own SPS; parameter sets are held and decoded in front of the next access
 + * unit.  NVSS_VIDEO_OUTPUT_DEVICE (0 = LVDS, as dio_manager.json sets it) selects the output, ALTSCREEN_FPS the
 + * configured rate (default 30).  A run of ALTSCREEN_BAD_FRAMES (default 10, dio_manager.json's badFramesThreshold)
 + * failed decodes ends the connection, so the hook reconnects with the parameter sets and a fresh IDR.
 + */
++#define _GNU_SOURCE   /* dladdr */
 +#include "sink.h"
 +#include "log_stamp.h"
 +
@@ -49,6 +59,13 @@ new file mode 100644
 +#define NVSS_DECODE_TRIES 3
 +#define NVSS_DECODE_TIMEOUT_MS 100u
 +#define SINK_MAX_CONFIG 1024u
++/* the unit's libnvss_video: handle +0x60 is its displaymanager link (WmOpenConnection), whose +4 is the layer id and
++ * +8 the KD stream, created on its NvSS_KdThread; 0x178c is the stream's boolean visibility */
++#define NVSS_CTX_WM 0x60u
++#define NVSS_WM_LAYER 0x04u
++#define NVSS_WM_STREAM 0x08u
++#define KD_STREAM_VISIBILITY 0x178c
++#define NVSS_RETRY_ENV "NVSS_VIDEO_RETRY_COUNT_TO_SET_DISPLAY_VISIBILITY"
 +
 +typedef uint32_t (*nvss_open_fn)(void **handle, const uint8_t *config);
 +typedef uint32_t (*nvss_configure_fn)(void *handle, const void *stream);
@@ -58,6 +75,7 @@ new file mode 100644
 +typedef uint32_t (*nvss_close_fn)(void *handle);
 +typedef int (*kd_init_fn)(void);
 +typedef void (*kd_term_fn)(void);
++typedef int (*kd_stream_bool_fn)(void *stream, int name, int32_t *value);
 +
 +struct nvss_backend {
 +    nvss_open_fn open;
@@ -68,6 +86,7 @@ new file mode 100644
 +    nvss_close_fn close;
 +    kd_init_fn kd_init;
 +    kd_term_fn kd_term;
++    kd_stream_bool_fn stream_bool;   /* kdGetStreamPropertybvNV; only with the unit's own libnvss_video */
 +};
 +
 +/* NvSSVideoDecode's buffer, as dio::NvssVideoImpl::decode builds it on the stack (ARM EABI: 24 bytes) */
@@ -95,6 +114,7 @@ new file mode 100644
 +static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 +static void *g_handle;
 +static unsigned g_width, g_height;
++static unsigned g_dest_width, g_dest_height;   /* where the picture shows on the display */
 +static int g_ready;                         /* a decoded IDR of this session went to the layer */
 +static unsigned g_bad;                      /* failed decodes in a row */
 +static unsigned long long g_units, g_failed;
@@ -145,6 +165,13 @@ new file mode 100644
 +    if (!g_nv.open || !g_nv.configure || !g_nv.get_attribs || !g_nv.set_attribs || !g_nv.decode || !g_nv.close) {
 +        fprintf(stderr, "%s altscreen_render[nvss]: libnvss_video unavailable (%s)\n", log_stamp(), dlerror());
 +        return -1;
++    }
++    {
++        
++        Dl_info info;
++
++        if (dladdr((void *)g_nv.open, &info) && info.dli_fname && strstr(info.dli_fname, "libnvss_video"))
++            *(void **)&g_nv.stream_bool = symbol(kd, "kdGetStreamPropertybvNV");
 +    }
 +    g_nv_resolved = 1;
 +    return 0;
@@ -341,10 +368,33 @@ new file mode 100644
 +    uint8_t attributes[NVSS_ATTR_BYTES];
 +
 +    memset(attributes, 0, sizeof(attributes));
-+    if (g_nv.get_attribs(g_handle, attributes) != NVSS_OK) return -1;
 +    attributes[NVSS_ATTR_VISIBILITY_SET] = 1;
 +    attributes[NVSS_ATTR_HIDDEN] = visible ? 0 : 1;
 +    return g_nv.set_attribs(g_handle, attributes) == NVSS_OK ? 0 : -1;
++}
++
++/* Lock held: the displaymanager's visibility for this layer (1 or 0), or -1 while the KD stream does not exist yet
++ * (libnvss_video then applies the displaymanager's first "visible" itself) or outside the unit's library. */
++static int wanted_visibility(void)
++{
++    const uint8_t *wm;
++    void *stream;
++    uint32_t layer;
++    int32_t value = 0;
++
++    if (!g_nv.stream_bool || !g_handle) return -1;
++    memcpy(&wm, (const uint8_t *)g_handle + NVSS_CTX_WM, sizeof(wm));
++    if (!wm) return -1;
++    memcpy(&layer, wm + NVSS_WM_LAYER, sizeof(layer));
++    memcpy(&stream, wm + NVSS_WM_STREAM, sizeof(stream));
++    if (layer != g_layer) {
++        fprintf(stderr, "%s altscreen_render[nvss]: unexpected libnvss_video layout (layer %u); not reading 0x178c\n",
++                log_stamp(), (unsigned)layer);
++        g_nv.stream_bool = NULL;
++        return -1;
++    }
++    if (!stream || g_nv.stream_bool(stream, KD_STREAM_VISIBILITY, &value) != 0) return -1;
++    return value != 0;
 +}
 +
 +/* Lock held. */
@@ -394,22 +444,46 @@ new file mode 100644
 +        return -1;
 +    }
 +    {
-+        const uint32_t rect[8] = {0, 0, width, height, width, height, 0, 0};
++        /* NvSS's default destination is the whole display; a stream as wide as the display keeps its own rows (the
++         * phone draws for this display's size), anything else is scaled to the display */
++        uint32_t shown[2], rect[8] = {0, 0, width, height, 0, 0, width, height};
 +
++        memcpy(shown, attributes + NVSS_ATTR_TARGET + 8, sizeof(shown));
++        if (shown[0] >= 64 && shown[0] <= 4096 && shown[1] >= 64 && shown[1] <= 4096 &&
++            !(width == shown[0] && height <= shown[1])) {
++            rect[6] = shown[0];
++            rect[7] = shown[1];
++        }
++        memset(attributes, 0, sizeof(attributes));
 +        attributes[NVSS_ATTR_RECT_VALID] = 1;
 +        memcpy(attributes + NVSS_ATTR_SOURCE, rect, sizeof(rect));
++        g_dest_width = rect[6];
++        g_dest_height = rect[7];
 +    }
-+    if ((status = g_nv.set_attribs(g_handle, attributes)) != NVSS_OK || set_visibility(1) < 0) {
++    /* rectangles only, then hidden before the first picture could take the display window */
++    if ((status = g_nv.set_attribs(g_handle, attributes)) != NVSS_OK || set_visibility(0) < 0) {
 +        fprintf(stderr, "%s altscreen_render[nvss]: attributes for %ux%u failed: %#x\n", log_stamp(), width, height,
 +                (unsigned)status);
 +        stop_locked("attributes failed");
 +        return -1;
 +    }
-+    g_width = width;
-+    g_height = height;
-+    g_units = g_failed = 0;
-+    fprintf(stderr, "%s altscreen_render[nvss]: layer %u open on output %u: %ux%u at %u fps\n", log_stamp(), g_layer,
-+            g_output_device, width, height, g_fps);
++    {
++        int wanted = wanted_visibility();
++
++        if (wanted == 1 && set_visibility(1) < 0) {
++            fprintf(stderr, "%s altscreen_render[nvss]: showing layer %u failed\n", log_stamp(), g_layer);
++            stop_locked("attributes failed");
++            return -1;
++        }
++        g_width = width;
++        g_height = height;
++        g_units = g_failed = 0;
++        fprintf(stderr,
++                "%s altscreen_render[nvss]: layer %u open on output %u: %ux%u at %u fps onto %ux%u, %s\n",
++                log_stamp(), g_layer, g_output_device, width, height, g_fps, g_dest_width, g_dest_height,
++                wanted == 1 ? "shown (displaymanager)" :
++                (wanted == 0 ? "hidden until the displaymanager shows it" : "hidden; the displaymanager shows it"));
++    }
 +    return 0;
 +}
 +
@@ -435,10 +509,13 @@ new file mode 100644
 +    g_output_device = env_unsigned("NVSS_VIDEO_OUTPUT_DEVICE", 0, 0, 1);
 +    g_fps = env_unsigned("ALTSCREEN_FPS", 30, 1, 60);
 +    g_bad_limit = env_unsigned("ALTSCREEN_BAD_FRAMES", 10, 1, 1000);
++    /* read by every NvSSVideoOpen: the window may still be the stock layer's for a moment at each switch */
++    setenv(NVSS_RETRY_ENV, "300", 0);
 +    if (resolve() < 0) return -1;
 +    if (g_nv.kd_init && g_nv.kd_init() == 0) g_kd_initialized = 1;
-+    fprintf(stderr, "%s altscreen_render[nvss]: libnvss_video ready (layer %u, output %u, kd %s)\n", log_stamp(),
-+            g_layer, g_output_device, g_kd_initialized ? "initialized" : "not initialized");
++    fprintf(stderr, "%s altscreen_render[nvss]: libnvss_video ready (layer %u, output %u, kd %s, %s %s)\n", log_stamp(),
++            g_layer, g_output_device, g_kd_initialized ? "initialized" : "not initialized", NVSS_RETRY_ENV,
++            getenv(NVSS_RETRY_ENV));
 +    return 0;
 +}
 +
@@ -817,6 +894,109 @@ diff --git a/hook/altscreen/altscreen_hook.c b/hook/altscreen/altscreen_hook.c
 +                         g->full[0], g->full[1], g->full[2], g->full[3],
 +                         g->sport[0], g->sport[1], g->sport[2], g->sport[3],
 +                         g->classic[0], g->classic[1], g->classic[2], g->classic[3]);
+diff --git a/hook/altscreen/nvss_window.c b/hook/altscreen/nvss_window.c
+new file mode 100644
+--- /dev/null
++++ b/hook/altscreen/nvss_window.c
+@@ -0,0 +1,98 @@
++/*
++ * MU1340 (Tegra 3): the CarPlay screen's display window, in dio_manager.
++ *
++ * libairplay's screen (dio::NvssVideoImpl, layer 59) and the cluster map's altscreen_render (layer 99) each drive a
++ * libnvss_video instance through the same Tegra display window, which only one can hold. The displaymanager shows one
++ * of the two layers at a time and tells each instance through its KD stream's property 0x178c, which libnvss_video
++ * applies itself. A fresh instance, though, starts visible and takes the window with its first picture, and the
++ * displaymanager's initial "hidden" never reaches it: a screen stream that starts while the cockpit shows the map
++ * would hold the window unseen and keep the map out, or wait on the map's window and end the session.
++ *
++ * libairplay opens one instance per screen stream and never sets its visibility. Right after it configures layer 59,
++ * this hides the layer and shows it again at once if the displaymanager wants it; libnvss_video applies every later
++ * change itself. Only when the layer's KD stream exists and answers: otherwise the stock behaviour is kept. The map's
++ * renderer does the same for layer 99 (altscreen_render/sink_nvss_tegra.c).
++ */
++#define _GNU_SOURCE
++#include <dlfcn.h>
++#include <pthread.h>
++#include <stdint.h>
++#include <string.h>
++
++#include "../framework/common.h"
++#include "../framework/logging.h"
++
++DEFINE_LOG_MODULE(nvss_window);
++
++#define NVSS_ATTR_BYTES 64u
++#define NVSS_ATTR_VISIBILITY_SET 0x3cu
++#define NVSS_ATTR_HIDDEN 0x3du
++/* the unit's libnvss_video: handle +0x60 is its displaymanager link (WmOpenConnection), whose +4 is the layer id and
++ * +8 the KD stream, created on its NvSS_KdThread; 0x178c is the stream's boolean visibility */
++#define NVSS_CTX_WM 0x60u
++#define NVSS_WM_LAYER 0x04u
++#define NVSS_WM_STREAM 0x08u
++#define KD_STREAM_VISIBILITY 0x178c
++#define CARPLAY_SCREEN_LAYER 59u
++#define NVSS_UNAVAILABLE 0x80000001u
++
++typedef uint32_t (*nvss_configure_fn)(void *handle, const void *stream);
++typedef uint32_t (*nvss_set_attribs_fn)(void *handle, const void *attributes);
++typedef int (*kd_stream_bool_fn)(void *stream, int name, int32_t *value);
++
++static pthread_once_t g_once = PTHREAD_ONCE_INIT;
++static nvss_configure_fn g_configure;
++static nvss_set_attribs_fn g_set_attribs;
++static kd_stream_bool_fn g_stream_bool;
++
++static void resolve(void)
++{
++    *(void **)&g_configure = dlsym(RTLD_NEXT, "NvSSVideoStreamConfigure");
++    *(void **)&g_set_attribs = dlsym(RTLD_NEXT, "NvSSVideoSetAttribs");
++    *(void **)&g_stream_bool = dlsym(RTLD_DEFAULT, "kdGetStreamPropertybvNV");
++}
++
++static int set_visibility(void *handle, int visible)
++{
++    uint8_t attributes[NVSS_ATTR_BYTES];
++
++    memset(attributes, 0, sizeof(attributes));
++    attributes[NVSS_ATTR_VISIBILITY_SET] = 1;
++    attributes[NVSS_ATTR_HIDDEN] = visible ? 0 : 1;
++    return g_set_attribs(handle, attributes) == 0 ? 0 : -1;
++}
++
++HOOK_EXPORT uint32_t NvSSVideoStreamConfigure(void *handle, const void *stream)
++{
++    const uint8_t *wm = NULL;
++    void *kd_stream = NULL;
++    uint32_t status, layer = 0;
++    int32_t value = 1;
++
++    pthread_once(&g_once, resolve);
++    if (!g_configure) {
++        LOG_ERROR(LOG_MODULE, "NvSSVideoStreamConfigure unresolved");
++        return NVSS_UNAVAILABLE;
++    }
++    status = g_configure(handle, stream);
++    if (status != 0 || !handle || !g_set_attribs || !g_stream_bool) return status;
++    memcpy(&wm, (const uint8_t *)handle + NVSS_CTX_WM, sizeof(wm));
++    if (!wm) return status;
++    memcpy(&layer, wm + NVSS_WM_LAYER, sizeof(layer));
++    if (layer != CARPLAY_SCREEN_LAYER) return status;
++    memcpy(&kd_stream, wm + NVSS_WM_STREAM, sizeof(kd_stream));
++    if (!kd_stream) {
++        LOG_WARN(LOG_MODULE, "screen layer %u: no KD stream yet; stock visibility kept", (unsigned)layer);
++        return status;
++    }
++    if (set_visibility(handle, 0) < 0) {
++        LOG_WARN(LOG_MODULE, "screen layer %u: hiding failed; stock visibility kept", (unsigned)layer);
++        return status;
++    }
++    if (g_stream_bool(kd_stream, KD_STREAM_VISIBILITY, &value) != 0) value = 1;
++    if (value && set_visibility(handle, 1) < 0)
++        LOG_WARN(LOG_MODULE, "screen layer %u: showing failed", (unsigned)layer);
++    LOG_WARN(LOG_MODULE, "screen layer %u configured %s", (unsigned)layer,
++             value ? "and shown (the displaymanager shows it)" : "hidden until the displaymanager shows it");
++    return status;
++}
 diff --git a/hook/audio/aac_asc.h b/hook/audio/aac_asc.h
 new file mode 100644
 --- /dev/null
@@ -1743,12 +1923,703 @@ new file mode 100644
 diff --git a/hook/carplay_hook.exports.map b/hook/carplay_hook.exports.map
 --- a/hook/carplay_hook.exports.map
 +++ b/hook/carplay_hook.exports.map
-@@ -64,0 +65,5 @@
+@@ -62,6 +62,12 @@
+         snd_pcm_plugin_setup;
+         snd_pcm_plugin_write;
+         snd_pcm_write_internal;
 +        nvaudio_pcm_open;
 +        nvaudio_set_pcm_info;
 +        nvaudio_create_metadata;
 +        nvaudio_pcm_write;
 +        nvaudio_pcm_close;
++        NvSSVideoStreamConfigure;
+     local:
+         *;
+ };
+diff --git a/hook/coverart/coverart_hook.c b/hook/coverart/coverart_hook.c
+--- a/hook/coverart/coverart_hook.c
++++ b/hook/coverart/coverart_hook.c
+@@ -17,6 +17,7 @@
+ #include "coverart_hook.h"
+ #include "jpeg_safety.h"
+ #include "coverart_stream.h"
++#include <errno.h>
+ 
+ #ifndef COVERART_MAX_DIMENSION
+ #define COVERART_MAX_DIMENSION 4096
+@@ -87,6 +88,7 @@
+ #define OUTPUT_WIDTH  256
+ #define COVERART_CALLBACK_DRAIN_MS 500
+ #define COVERART_WORKER_DRAIN_MS 1000
++#define COVERART_EARLY_FILE_MS 2000u
+ #define OUTPUT_HEIGHT 256
+ 
+ /* Function pointer types — only write() is still resolved (for the PNG output
+@@ -143,12 +145,25 @@
+ static uint64_t early_transfer;
+ static int early_file;
+ static void queue_image_locked(uint8_t *data, size_t len, uint64_t owner);
++static uint64_t coverart_monotonic_ms(void) {
++    struct timespec ts = {0, 0};
++    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
++        LOG_WARN(LOG_MODULE, "Cover art clock unavailable: %s", strerror(errno));
++        return 0;
++    }
++    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u + 1u;
++}
++static uint64_t (*coverart_clock_ms_fn)(void) = coverart_monotonic_ms;
++
+ /* Both the metadata tap and image worker access this under worker_mutex.
+  * File-transfer identifiers are reusable, including on consecutive songs. */
+ static struct {
+-    char title[512], artist[512];
++    char title[512], artist[512], album[512];
+     uint64_t item, transfer, decoded_transfer;
++    uint64_t text_ts_ms, file_only_ts_ms;
++    uint32_t duration;
+     int expected_file;
++    bool has_duration;
+     bool claimed;
+ } track = { .expected_file = -1 };
+ 
+@@ -461,8 +476,14 @@
+  * whether its metadata arrives before Setup, between chunks, or after the file. */
+ static void bind_announced_file(void) {
+     int file = track.expected_file;
+-    if (file < 0 || track.transfer || !arrivals[file].serial || arrivals[file].bound ||
+-        item_epoch - arrivals[file].epoch > 1) return;
++    if (file < 0 || track.transfer || !arrivals[file].serial || arrivals[file].bound) return;
++    if (item_epoch - arrivals[file].epoch > 1) {
++        LOG_WARN(LOG_MODULE,
++                 "cover bind skipped: file=%d stale epoch diff=%llu (item=%llu arrival=%llu)",
++                 file, (unsigned long long)(item_epoch - arrivals[file].epoch),
++                 (unsigned long long)item_epoch, (unsigned long long)arrivals[file].epoch);
++        return;
++    }
+     track.transfer = arrivals[file].serial;
+     arrivals[file].bound = true;
+     if (early_data && early_transfer == track.transfer) {
+@@ -542,68 +563,119 @@
+ 
+ static bool coverart_now_playing(hook_context_t *ctx, const iap2_frame_t *frame) {
+     iap2_tlv_t group, field;
+-    char title[sizeof(track.title)], artist[sizeof(track.artist)];
++    char title[sizeof(track.title)], artist[sizeof(track.artist)], album[sizeof(track.album)];
+     if (ctx->direction != MSG_DIR_INCOMING || frame->msgid != IAP2_MSG_NOW_PLAYING_UPDATE ||
+         !iap2_find_tlv(frame->payload, frame->payload_len, 0, &group)) return false;
+     bool has_title = iap2_find_tlv(group.value, group.value_len, 1, &field);
+     if (has_title) read_label(&field, title, sizeof(title));
++    bool has_duration = iap2_find_tlv(group.value, group.value_len, 4, &field) && field.value_len == 4;
++    uint32_t duration = has_duration ? read_be32(field.value) : 0;
++    bool has_album = iap2_find_tlv(group.value, group.value_len, 6, &field);
++    if (has_album) read_label(&field, album, sizeof(album));
+     bool has_artist = iap2_find_tlv(group.value, group.value_len, 12, &field);
+     if (has_artist) read_label(&field, artist, sizeof(artist));
+     bool has_item = iap2_find_tlv(group.value, group.value_len, 0, &field) && field.value_len == 8;
+     uint64_t item = has_item ? read_be64(field.value) : 0;
+     bool has_file = iap2_find_tlv(group.value, group.value_len, 26, &field);
+     int file = has_file && field.value_len == 1 ? field.value[0] : -1;
++    bool explicit_no_art = has_file && file < 0;
++    uint64_t now_ms = coverart_clock_ms_fn();
+     pthread_mutex_lock(&worker_mutex);
+     bool same_id = has_item && item && item == track.item;
++    bool item_changed = !same_id && has_item && track.item && item != track.item;
++    bool title_changed = has_title && track.title[0] && strcmp(title, track.title) != 0;
++    bool artist_differs = has_artist && strcmp(artist, track.artist) != 0;
++    bool album_differs = has_album && strcmp(album, track.album) != 0;
++    bool has_known_duration = track.has_duration && track.duration != 0;
++    bool duration_differs = has_duration && has_known_duration && duration != track.duration;
++    bool has_track_anchor = track.artist[0] != 0 || track.album[0] != 0 || has_known_duration;
++    /* Synchronized lyrics apps (e.g. Soda Music, QQ Music, NetEase) push live
++     * lyric lines by mutating MediaItemTitle mid-song without TLV 26 and with
++     * unchanged artist/album/duration. Treat those as a same-track relabel so
++     * valid artwork and artist survive every lyric tick. */
++    bool is_lyric_update = !same_id && !item_changed && title_changed && title[0] != 0 &&
++                           !has_file && has_track_anchor &&
++                           !artist_differs && !album_differs && !duration_differs;
++    bool empty_title = has_title && title[0] == 0;
+     /* Title and artist are what the consumer matches artwork against.
+      * Ignore artist-only partial deltas without item ID or title (iOS sends
+      * these ~2.5s after connect without announcing a new track/artwork). */
+-    bool text_new = !same_id && ((has_title && track.title[0] && strcmp(title, track.title)) ||
+-        (has_artist && (has_title || has_item) && track.artist[0] && strcmp(artist, track.artist)));
+-    bool new_item = text_new || (!same_id && has_item && track.item && item != track.item);
++    bool text_new = empty_title || (!same_id && !is_lyric_update && (title_changed ||
++        (has_artist && (has_title || has_item) && track.artist[0] && strcmp(artist, track.artist))));
++    bool new_item = text_new || item_changed;
+     bool relabel = (has_title && strcmp(title, track.title)) || (has_artist && strcmp(artist, track.artist));
+     bool was_claimed = track.claimed;
++    bool adopt_recent_file = new_item && !has_file && (!has_title || title[0] != 0) &&
++                             track.expected_file >= 0 && track.file_only_ts_ms != 0 &&
++                             now_ms >= track.file_only_ts_ms &&
++                             (now_ms - track.file_only_ts_ms) <= COVERART_EARLY_FILE_MS;
+     if (new_item) {
+         ++item_epoch;
+         if (early_data && item_epoch - arrivals[early_file].epoch > 1) drop_early_image();
+         track.item = 0;
+-        track.expected_file = -1;
+-        track.transfer = 0;
++        if (!adopt_recent_file) {
++            track.expected_file = -1;
++            track.transfer = 0;
++        }
++        track.file_only_ts_ms = 0;
++    }
++    if (text_new && has_title) {
++        /* A genuine new track title drops stale fields omitted in the new packet
++         * (never on mid-track lyric updates, same_id, or ID-only deltas). */
++        if (!has_artist) track.artist[0] = 0;
++        if (!has_album) track.album[0] = 0;
++        if (!has_duration) { track.duration = 0; track.has_duration = false; }
+     }
+     if (has_item) track.item = item;
+     if (has_title) {
+-        /* Match now_playing.c: a new track title drops stale artist from the
+-         * previous song when omitted in the new packet. */
+-        if (!track.title[0] || strcmp(title, track.title) != 0)
+-            track.artist[0] = 0;
++        if (title[0] == 0) track.text_ts_ms = 0;
++        else if (!track.title[0] || new_item) track.text_ts_ms = now_ms;
+         strcpy(track.title, title);
+     }
+     if (has_artist) strcpy(track.artist, artist);
++    if (has_album) strcpy(track.album, album);
++    if (has_duration) { track.duration = duration; track.has_duration = true; }
+     bool refile = has_file && (track.expected_file != file ||
+         (file >= 0 && arrivals[file].serial && !arrivals[file].bound &&
+          arrivals[file].serial != track.transfer));
+     if (refile) {
++        bool standalone_file = !has_title && !has_artist && !has_item &&
++                               !has_album && !has_duration && file >= 0;
++        bool had_real_cover = was_claimed && !g_coverart.provisional;
++        bool after_initial_window = track.text_ts_ms != 0 && now_ms >= track.text_ts_ms &&
++                                    (now_ms - track.text_ts_ms) >= COVERART_EARLY_FILE_MS;
++        if (standalone_file && (had_real_cover || after_initial_window))
++            track.file_only_ts_ms = now_ms;
++        else
++            track.file_only_ts_ms = 0;
+         track.expected_file = file;
+         track.transfer = 0;
++    } else if (explicit_no_art) {
++        track.file_only_ts_ms = 0;
+     }
+     bind_announced_file();
+-    if (new_item || relabel || refile) {
+-        /* The published image stays valid while the track text is unchanged:
+-         * a new persistent ID or a re-announced artwork file alone must not
+-         * blank it. A replacement file swaps in once it has decoded. Only a
+-         * different title or artist retires the image. */
+-        bool keep = was_claimed && !text_new && track.title[0] && g_coverart.last_crc;
++    if (new_item || relabel || refile || explicit_no_art) {
++        /* The published image stays valid while the track identity is unchanged:
++         * a new persistent ID, a re-announced artwork file, or a mid-track lyric
++         * title update alone must not blank it. Only a genuine new track (unless
++         * adopting an early standalone artwork) or explicit empty TLV 26 retires it. */
++        bool keep = was_claimed && !text_new && !explicit_no_art && track.title[0] && g_coverart.last_crc;
+         set_claim(keep || cover_matches(), relabel);
+     }
+     bool claimed = track.claimed;
+     unsigned long long transfer = track.transfer;
+     pthread_mutex_unlock(&worker_mutex);
+     /* Flags only, never the text. Explains every claim transition on the unit. */
+-    if (new_item || refile || claimed != was_claimed)
++    if (new_item || refile || explicit_no_art || claimed != was_claimed)
+         LOG_INFO(LOG_MODULE,
+-                 "NowPlaying id=%d/%d title=%d artist=%d file=%d text_new=%d new_item=%d transfer=%llu claimed=%d->%d",
+-                 has_item, same_id, has_title, has_artist, has_file ? file : -2, text_new, new_item,
++                 "NowPlaying id=%d/%d title=%d artist=%d alb=%d dur=%d file=%d lyric=%d adopt=%d text_new=%d new_item=%d transfer=%llu claimed=%d->%d",
++                 has_item, same_id, has_title, has_artist, has_album, has_duration,
++                 has_file ? file : -2, is_lyric_update, adopt_recent_file, text_new, new_item,
+                  transfer, was_claimed, claimed);
++    else if (is_lyric_update)
++        LOG_DEBUG(LOG_MODULE,
++                  "NowPlaying lyric relabel title=1 artist=%d claimed=%d",
++                  has_artist, claimed);
+     return false;
+ }
+ 
+@@ -685,7 +757,7 @@
+     uint8_t* rgb = stbi_load_from_memory(data, (int)len, &src_w, &src_h, &channels, 3);
+ 
+     if (!rgb || src_w <= 0 || src_h <= 0) {
+-        LOG_DEBUG(LOG_MODULE, "Image decode failed (len=%zu)", len);
++        LOG_WARN(LOG_MODULE, "Image decode failed (len=%zu)", len);
+         if (rgb) stbi_image_free(rgb);
+         return 0;
+     }
+@@ -937,9 +1009,21 @@
+      * logger. No image/control payload capture or receive-thread file I/O. */
+     static uint32_t stats_generation;
+     static unsigned stats_reports;
++    static unsigned anom_reports;
+     const coverart_stream_stats_t *stats = &g_recv_stream.stats;
+     if (stats_generation != generation) {
+-        stats_generation = generation; stats_reports = 0;
++        stats_generation = generation; stats_reports = 0; anom_reports = 0;
++    }
++    if (anom_reports < 16 &&
++        (stats->rejected_setups != previous.rejected_setups ||
++         stats->gaps != previous.gaps ||
++         stats->bad_checksum != previous.bad_checksum)) {
++        ++anom_reports;
++        LOG_WARN(LOG_MODULE,
++                 "RX anomaly file=%u op=%02x setup_type=%u rejected=%u gaps=%u checksum=%u pending=%u",
++                 stats->file, stats->op, stats->setup_type,
++                 (unsigned)stats->rejected_setups, (unsigned)stats->gaps,
++                 (unsigned)stats->bad_checksum, (unsigned)g_recv_stream.pending_bytes);
+     }
+     if (stats_reports < 64 &&
+         (stats->setups != previous.setups || stats->starts != previous.starts ||
+@@ -1010,6 +1094,7 @@
+                 worker_generation = recv_generation;
+                 track.transfer = 0;
+                 track.decoded_transfer = 0;
++                track.file_only_ts_ms = 0;
+                 /* A following file can coalesce the queued disk cleanup. Clear the
+                  * sticky state now so the previous image cannot survive that race. */
+                 track.claimed = false;
+@@ -1021,7 +1106,19 @@
+         pthread_mutex_unlock(&recv_mutex);coverart_callback_leave();return;
+     }
+     uint8_t *image=NULL;size_t size=0;
++    uint32_t prev_rejected = g_recv_stream.stats.rejected_setups;
+     coverart_stream_file(&g_recv_stream,data,length,&image,&size);
++    if (g_recv_stream.stats.rejected_setups != prev_rejected) {
++        static unsigned wl_reject_logs = 0;
++        if (wl_reject_logs < 16) {
++            ++wl_reject_logs;
++            LOG_WARN(LOG_MODULE,
++                     "wireless FileTransfer rejected file=%u op=%02x setup_len=%u setup_type=%u total_rejected=%u",
++                     g_recv_stream.stats.file, g_recv_stream.stats.op,
++                     g_recv_stream.stats.setup_len, g_recv_stream.stats.setup_type,
++                     (unsigned)g_recv_stream.stats.rejected_setups);
++        }
++    }
+     if (image) enqueue_complete_image(image, size);
+     pthread_mutex_unlock(&recv_mutex);coverart_callback_leave();
+ }
+diff --git a/hook/wireless/audio_codec.c b/hook/wireless/audio_codec.c
+--- a/hook/wireless/audio_codec.c
++++ b/hook/wireless/audio_codec.c
+@@ -40,9 +40,21 @@
+     if (!c || cp_audio_geometry_for(format,&c->geometry)) goto failed;
+     if (c->geometry.opus) {
+         if (encoder) {
++            /* Match Apple CarPlay SDK low-latency Opus voice profile
++             * (AirPlayCommon.h: 48 kbps <= 24 kHz, 96 kbps @ 48 kHz;
++             * APSAudioConverterStub.c: VOIP, constrained VBR, 16-bit LSB). */
++            opus_int32 bitrate = c->geometry.rate <= 24000u ? 48000 : 96000;
+             c->encoder=opus_encoder_create(c->geometry.rate,1,OPUS_APPLICATION_VOIP,&err);
+-            if (err || !c->encoder || opus_encoder_ctl(c->encoder,OPUS_SET_BITRATE(32000)) ||
+-                opus_encoder_ctl(c->encoder,OPUS_SET_COMPLEXITY(5))) goto failed;
++            if (err || !c->encoder ||
++                opus_encoder_ctl(c->encoder,OPUS_SET_BITRATE(bitrate)) ||
++                opus_encoder_ctl(c->encoder,OPUS_SET_BANDWIDTH(OPUS_AUTO)) ||
++                opus_encoder_ctl(c->encoder,OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE)) ||
++                opus_encoder_ctl(c->encoder,OPUS_SET_VBR(1)) ||
++                opus_encoder_ctl(c->encoder,OPUS_SET_VBR_CONSTRAINT(1)) ||
++                opus_encoder_ctl(c->encoder,OPUS_SET_COMPLEXITY(8)) ||
++                opus_encoder_ctl(c->encoder,OPUS_SET_INBAND_FEC(0)) ||
++                opus_encoder_ctl(c->encoder,OPUS_SET_DTX(0)) ||
++                opus_encoder_ctl(c->encoder,OPUS_SET_LSB_DEPTH(16))) goto failed;
+         } else {
+             c->decoder=opus_decoder_create(c->geometry.rate,1,&err);
+             if (err || !c->decoder) goto failed;
+@@ -103,6 +115,17 @@
+     }
+     return -1;
+ }
++int cp_audio_codec_conceal(cp_audio_codec *c,int16_t *pcm,size_t samples,unsigned *frames)
++{
++    int n;
++    if (frames) *frames=0;
++    if (!c || !c->decoder || !pcm || !frames ||
++        samples < c->geometry.frames*c->geometry.channels) return -1;
++    n=opus_decode(c->decoder,NULL,0,pcm,(int)c->geometry.frames,0);
++    if (n!=(int)c->geometry.frames) return -1;
++    *frames=(unsigned)n;
++    return 0;
++}
+ int cp_audio_codec_encode(cp_audio_codec *c,const int16_t *pcm,unsigned frames,
+                          void *au,size_t capacity)
+ {
+diff --git a/hook/wireless/audio_codec.h b/hook/wireless/audio_codec.h
+--- a/hook/wireless/audio_codec.h
++++ b/hook/wireless/audio_codec.h
+@@ -6,7 +6,11 @@
+ #define CP_AUDIO_AAC_44K (UINT64_C(1)<<22)
+ #define CP_AUDIO_AAC_48K (UINT64_C(1)<<23)
+ #define CP_AUDIO_AAC (CP_AUDIO_AAC_44K | CP_AUDIO_AAC_48K)
+-#define CP_AUDIO_OPUS ((UINT64_C(1)<<28) | (UINT64_C(1)<<29) | (UINT64_C(1)<<30))
++#define CP_AUDIO_OPUS_16K (UINT64_C(1)<<28)
++#define CP_AUDIO_OPUS_24K (UINT64_C(1)<<29)
++#define CP_AUDIO_OPUS_48K (UINT64_C(1)<<30)
++#define CP_AUDIO_OPUS (CP_AUDIO_OPUS_16K | CP_AUDIO_OPUS_24K | CP_AUDIO_OPUS_48K)
++#define CP_AUDIO_OPUS_HI (CP_AUDIO_OPUS_24K | CP_AUDIO_OPUS_48K)
+ #define CP_AUDIO_AU_MAX 1416u
+ #define CP_AUDIO_SAMPLES_MAX 2048u
+ 
+@@ -19,6 +23,8 @@
+ void cp_audio_codec_reset(cp_audio_codec *codec);
+ int cp_audio_codec_decode(cp_audio_codec *codec, const void *au, size_t length,
+                          int16_t *pcm, size_t samples, unsigned *frames);
++int cp_audio_codec_conceal(cp_audio_codec *codec, int16_t *pcm, size_t samples,
++                           unsigned *frames);
+ int cp_audio_codec_encode(cp_audio_codec *codec, const int16_t *pcm, unsigned frames,
+                          void *au, size_t capacity);
+ /* Probe the actual Cinemo plugin once, outside the loader lock. */
+diff --git a/hook/wireless/audio_queue.c b/hook/wireless/audio_queue.c
+--- a/hook/wireless/audio_queue.c
++++ b/hook/wireless/audio_queue.c
+@@ -5,6 +5,8 @@
+ #include <string.h>
+ #define AU_COUNT 192u /* ~4.46 s @ 44.1 kHz / ~4.09 s @ 48 kHz; fits uint8_t order[] */
+ #define RAMP_FRAMES 64u /* ~1.3 ms @ 48 kHz micro-fade on jitter silence */
++#define SILENCE_LSB 4 /* ~-78.3 dBFS: absorbs AAC-LC/Opus dither and rounding tail */
++#define OPUS_PLC_MAX_FRAMES 3u /* up to 60 ms of Opus PLC before silence fade-out */
+ /* Require ~2.1-2.2 s of distinct advancing late AUs before reset so the escape
+  * hatch never fights the 2.0 s buffered hold and duplicate retransmits of one
+  * stale timestamp can never anchor playout. */
+@@ -14,9 +16,10 @@
+     cp_audio_codec *codec;
+     cp_audio_geometry geometry;
+     unsigned count, latency_ms, started, have_input, empty_frames, in_gap;
+-    unsigned fade_in, consec_late_drops, have_last_late;
++    unsigned fade_in, consec_late_drops, have_last_late, plc_frames;
+     unsigned stutter_events, played_since_empty;
+-    uint32_t last_late_ts;
++    unsigned had_nonzero;
++    uint32_t last_late_ts, tail_silence_frames;
+     struct cp_audio_queue_stats stats;
+     int16_t last_sample[2];
+     uint64_t deadline;
+@@ -39,28 +42,49 @@
+     for (unsigned i=0;i<AU_COUNT;++i) q->order[i]=(uint8_t)i;
+     /* Wireless MainHigh AAC-LC (type 102) arrives in bursts with audioLatencyMs=1000;
+      * allow up to 1200 ms buffering (192 slots = ~4.46 s @ 44.1 kHz). */
+-    q->latency_ms=latency_ms>1200?1200:latency_ms;
++    q->latency_ms=latency_ms>CP_AUDIO_QUEUE_MAX_LATENCY_MS?CP_AUDIO_QUEUE_MAX_LATENCY_MS:latency_ms;
+     return q;
+ failed:
+     cp_audio_queue_destroy(q); return NULL;
+ }
+ void cp_audio_queue_destroy(cp_audio_queue *q)
+ { if (q) { cp_audio_codec_destroy(q->codec); free(q); } }
+-void cp_audio_queue_reset(cp_audio_queue *q)
+-{
+-    if (!q) return;
++static void reset_state(cp_audio_queue *q)
++{
+     q->count=q->started=q->have_input=q->empty_frames=q->in_gap=q->pcm_frames=q->pcm_offset=0;
+     q->fade_in=0; q->consec_late_drops=0; q->have_last_late=0; q->last_late_ts=0;
++    q->plc_frames=0;
+     q->stutter_events=0; q->played_since_empty=0;
+     q->last_sample[0]=0; q->last_sample[1]=0;
+     q->deadline=0;
+     cp_audio_codec_reset(q->codec);
+ }
++void cp_audio_queue_reset(cp_audio_queue *q)
++{
++    if (!q) return;
++    reset_state(q);
++    q->had_nonzero=0;
++    q->tail_silence_frames=0;
++}
+ void cp_audio_queue_get_stats(const cp_audio_queue *q, struct cp_audio_queue_stats *out)
+ {
+     if (!out) return;
+     if (!q) { memset(out, 0, sizeof(*out)); return; }
+     *out = q->stats;
++    if (q->geometry.rate) {
++        uint64_t queued_frames = (uint64_t)q->count * (uint64_t)q->geometry.frames;
++        if (!q->plc_frames && q->pcm_frames > q->pcm_offset)
++            queued_frames += (uint64_t)(q->pcm_frames - q->pcm_offset);
++        uint64_t qms = (queued_frames * 1000u) / q->geometry.rate;
++        uint64_t tsms = ((uint64_t)q->tail_silence_frames * 1000u) / q->geometry.rate;
++        out->queued_ms = qms > UINT32_MAX ? UINT32_MAX : (uint32_t)qms;
++        out->tail_silence_ms = tsms > UINT32_MAX ? UINT32_MAX : (uint32_t)tsms;
++        out->had_audio = q->had_nonzero ? 1u : 0u;
++    } else {
++        out->queued_ms = 0;
++        out->tail_silence_ms = 0;
++        out->had_audio = 0;
++    }
+ }
+ static void pop(cp_audio_queue *q)
+ {
+@@ -83,7 +107,7 @@
+                 q->last_late_ts = timestamp;
+                 if (++q->consec_late_drops >= CONSEC_LATE_RESET_LIMIT) {
+                     q->stats.resets++;
+-                    cp_audio_queue_reset(q);
++                    reset_state(q);
+                     /* Fall through to accept this advancing AU as fresh anchor. */
+                 } else {
+                     q->stats.late_drops++;
+@@ -108,7 +132,7 @@
+                 q->last_late_ts = timestamp;
+                 if (++q->consec_late_drops >= CONSEC_LATE_RESET_LIMIT) {
+                     q->stats.resets++;
+-                    cp_audio_queue_reset(q);
++                    reset_state(q);
+                     /* Fall through to accept this advancing AU as fresh anchor. */
+                 } else {
+                     q->stats.late_drops++;
+@@ -136,7 +160,7 @@
+     }
+     if (q->count==AU_COUNT || ((q->started || q->have_input) && lead>fwd_limit)) {
+         q->stats.resets++;
+-        cp_audio_queue_reset(q);
++        reset_state(q);
+     }
+     uint8_t slot=q->order[q->count];
+     for (i=q->count;i && distance(timestamp,q->au[q->order[i-1]].timestamp)<0;--i)
+@@ -169,15 +193,46 @@
+     }
+     q->fade_in = RAMP_FRAMES;
+ }
++static void add_tail_silence(struct cp_audio_queue *q, size_t frames)
++{
++    if (!q->had_nonzero || !frames) return;
++    q->tail_silence_frames = frames >= (size_t)(UINT32_MAX - q->tail_silence_frames)
++        ? UINT32_MAX
++        : q->tail_silence_frames + (uint32_t)frames;
++}
++static void track_tail_silence(struct cp_audio_queue *q, const int16_t *buf,
++                               size_t total_frames, unsigned channels)
++{
++    size_t trailing = 0, f = total_frames;
++    while (f > 0) {
++        size_t i = f - 1u;
++        int audible = 0;
++        for (unsigned c = 0; c < channels; ++c) {
++            int32_t s = buf[i * channels + c];
++            if (s < -SILENCE_LSB || s > SILENCE_LSB) { audible = 1; break; }
++        }
++        if (audible) break;
++        ++trailing;
++        --f;
++    }
++    if (f > 0) {
++        q->had_nonzero = 1;
++        q->tail_silence_frames = trailing > UINT32_MAX ? UINT32_MAX : (uint32_t)trailing;
++    } else {
++        add_tail_silence(q, total_frames);
++    }
++}
+ int cp_audio_queue_read(cp_audio_queue *q,int16_t *out,size_t samples,uint64_t now)
+ {
+-    size_t remaining;
++    int16_t *base;
++    size_t total_frames, remaining;
+     unsigned channels;
+     if (!q || !out || samples>65536 || samples%q->geometry.channels) return -1;
+     memset(out,0,samples*sizeof(*out));
+-    channels=q->geometry.channels; remaining=samples/channels;
++    base=out;
++    channels=q->geometry.channels; total_frames=remaining=samples/channels;
+     if (!q->started) {
+-        if (!q->count || now<q->deadline) return 0;
++        if (!q->count || now<q->deadline) { add_tail_silence(q,total_frames); return 0; }
+         q->cursor=q->au[q->order[0]].timestamp;
+         q->started=1;
+         q->empty_frames=0;
+@@ -197,7 +252,7 @@
+                 emit_gap_silence(q,out,n,channels);
+                 q->cursor+=n;out+=n*channels;remaining-=n;continue;
+             }
+-            q->in_gap=0;
++            if (!q->plc_frames) q->in_gap=0;
+             if (n>remaining) n=(unsigned)remaining;
+             memcpy(out,q->pcm+q->pcm_offset*channels,n*channels*sizeof(*out));
+             if (q->fade_in) {
+@@ -216,7 +271,7 @@
+                 q->last_sample[1] = channels > 1u ? out[(n - 1u) * channels + 1u] : out[(n - 1u) * channels];
+             }
+             q->pcm_offset+=n; q->cursor+=n;
+-            if (n) {
++            if (n && !q->plc_frames) {
+                 q->played_since_empty += n;
+                 if (q->played_since_empty >= 4u * q->geometry.rate)
+                     q->stutter_events = 0;
+@@ -228,6 +283,7 @@
+                 q->started=0; q->deadline=0; q->empty_frames=0; q->in_gap=0;
+                 q->fade_in=0; q->last_sample[0]=0; q->last_sample[1]=0;
+                 q->stutter_events=0; q->played_since_empty=0;
++                track_tail_silence(q,base,total_frames,channels);
+                 return 0;
+             }
+             /* Ride out transient Wi-Fi jitter with silence for this read rather
+@@ -238,7 +294,7 @@
+              * without 4 s of clean playback (escapes zero-cushion stutter loops). */
+             if (!q->empty_frames) {
+                 q->stats.empty_events++;
+-                if (q->latency_ms >= 250u) {
++                if (q->latency_ms >= CP_AUDIO_QUEUE_BUFFERED_MIN_MS) {
+                     if (q->played_since_empty >= 4u * q->geometry.rate)
+                         q->stutter_events = 1;
+                     else
+@@ -259,17 +315,19 @@
+                 q->last_sample[1] = 0;
+             }
+             q->fade_in = RAMP_FRAMES;
++            q->plc_frames = 0;
+             q->cursor+=(uint32_t)remaining;
+             q->empty_frames+=(unsigned)remaining;
+             /* Short-latency streams re-anchor after 200 ms; buffered MainHigh
+              * (>= 250 ms) holds timeline up to 2.0 s across a single stall,
+              * or re-anchors earlier once repeated underruns show 0 ms cushion. */
+-            unsigned empty_limit = q->latency_ms < 250u ? (q->geometry.rate / 5u) : (2u * q->geometry.rate);
++            unsigned empty_limit = q->latency_ms < CP_AUDIO_QUEUE_BUFFERED_MIN_MS ? (q->geometry.rate / 5u) : (2u * q->geometry.rate);
+             if (q->empty_frames >= empty_limit ||
+-                (q->latency_ms >= 250u && q->stutter_events >= 3u)) {
++                (q->latency_ms >= CP_AUDIO_QUEUE_BUFFERED_MIN_MS && q->stutter_events >= 3u)) {
+                 q->stats.reanchors++;
+-                cp_audio_queue_reset(q);
+-            }
++                reset_state(q);
++            }
++            track_tail_silence(q,base,total_frames,channels);
+             return 0;
+         } else {
+             struct au *a=&q->au[q->order[0]];
+@@ -278,8 +336,30 @@
+             q->empty_frames=0;
+             /* Never pop/decode a future AU while missing packets precede it:
+              * advancing input_end early would reject RTCP retransmissions for
+-             * the remaining gap slots that still have time before playout. */
++             * the remaining gap slots that still have time before playout.
++             * For Opus voice/prompt streams (which have no RTCP retransmit),
++             * conceal up to OPUS_PLC_MAX_FRAMES (60 ms) of whole lost packets
++             * with Opus PLC instead of punching silence holes into speech,
++             * while still advancing input_end by only one frame at a time. */
+             if (ahead>0) {
++                if (q->geometry.opus && q->have_input &&
++                    (uint32_t)ahead >= q->geometry.frames &&
++                    q->plc_frames < OPUS_PLC_MAX_FRAMES &&
++                    !cp_audio_codec_conceal(q->codec, q->pcm,
++                                            CP_AUDIO_SAMPLES_MAX, &frames) &&
++                    frames == q->geometry.frames) {
++                    if (!q->in_gap) {
++                        q->in_gap = 1;
++                        q->stats.gap_events++;
++                    }
++                    q->stats.gap_frames += frames;
++                    q->plc_frames++;
++                    q->pcm_stamp = q->cursor;
++                    q->input_end = q->cursor + frames;
++                    q->pcm_frames = frames;
++                    q->pcm_offset = 0;
++                    continue;
++                }
+                 n=(uint32_t)ahead;if(n>remaining)n=(unsigned)remaining;
+                 emit_gap_silence(q,out,n,channels);
+                 q->cursor+=n;out+=n*channels;remaining-=n;continue;
+@@ -293,8 +373,10 @@
+                                           CP_AUDIO_SAMPLES_MAX,&frames);
+             pop(q);
+             if(err || (frames && frames!=q->geometry.frames)) {
++                q->plc_frames=0;
+                 cp_audio_codec_reset(q->codec);continue;
+             }
++            q->plc_frames=0;
+             /* The native AAC canary suppresses the first priming AU. An
+              * independent FFmpeg decode confirms the next output belongs
+              * to the CURRENT AU, not to the suppressed predecessor. Keep
+@@ -304,5 +386,6 @@
+         }
+         out+=n*channels; remaining-=n;
+     }
++    track_tail_silence(q,base,total_frames,channels);
+     return 0;
+ }
+diff --git a/hook/wireless/audio_queue.h b/hook/wireless/audio_queue.h
+--- a/hook/wireless/audio_queue.h
++++ b/hook/wireless/audio_queue.h
+@@ -2,6 +2,8 @@
+ #define CP_WIRELESS_AUDIO_QUEUE_H
+ #include "audio_codec.h"
+ typedef struct cp_audio_queue cp_audio_queue;
++#define CP_AUDIO_QUEUE_BUFFERED_MIN_MS 250u /* >=250 ms uses 2.0 s buffered ride-out */
++#define CP_AUDIO_QUEUE_MAX_LATENCY_MS  1200u
+ struct cp_audio_queue_stats {
+     uint32_t resets;
+     uint32_t late_drops;
+@@ -10,6 +12,15 @@
+     uint32_t gap_events;
+     uint32_t gap_frames;
+     uint32_t empty_events;
++    /* Instantaneous payload sum of queued AUs plus remaining non-PLC PCM frames
++     * (does not span timestamp gaps; may include 1 undecoded AAC priming AU;
++     * truncated toward zero). */
++    uint32_t queued_ms;
++    /* Trailing emitted near-zero PCM (|sample| <= 4, ~-78.3 dBFS) since the last
++     * audible frame in this segment (retained across internal re-anchors, cleared
++     * by explicit cp_audio_queue_reset). */
++    uint32_t tail_silence_ms;
++    uint8_t had_audio;
+ };
+ cp_audio_queue *cp_audio_queue_create(uint64_t format, unsigned latency_ms);
+ void cp_audio_queue_destroy(cp_audio_queue *queue);
+diff --git a/hook/wireless/audio_stream.c b/hook/wireless/audio_stream.c
+--- a/hook/wireless/audio_stream.c
++++ b/hook/wireless/audio_stream.c
+@@ -128,10 +128,12 @@
+ HOOK_EXPORT int RTPJitterBufferInit(void *jitter,int rate,int bpf,int latency)
+ {
+     pthread_once(&jb_once,resolve_jb);
+-    uint64_t format=cp_media_audio_format(jitter);
+-    unsigned media_latency=cp_media_audio_latency(jitter);
++    struct cp_media_audio_info info;
++    cp_media_audio_lookup(jitter,&info);
++    uint64_t format=info.format;
++    unsigned media_latency=info.latency_ms;
+     unsigned eff_latency=latency<0?0:(unsigned)latency;
+-    int is_alt=cp_media_audio_is_alt(jitter);
++    int is_alt=info.is_alt;
+     unsigned rt_cap=wireless_rt_buffer_cap_ms();
+     int native_latency=latency;
+     if(media_latency>eff_latency)eff_latency=media_latency;
+@@ -225,8 +227,10 @@
+     struct stream_ticket ticket=stream_capture(jitter);
+     cp_audio_queue *old_queue=NULL;
+     cp_audio_codec *old_encoder=NULL;
++#if ENABLE_LOGGING
+     uint64_t old_format=0;
+     unsigned old_rate=0;
++#endif
+     int had_stream=0;
+     stream_mutation_lock();
+     pthread_mutex_lock(&lock);
+@@ -238,8 +242,10 @@
+         had_stream=1;
+         old_queue=s->queue;
+         old_encoder=s->encoder;
++#if ENABLE_LOGGING
+         old_format=s->format;
+         old_rate=s->geometry.rate;
++#endif
+         memset(s,0,sizeof(*s));
+     }
+     pthread_mutex_unlock(&lock);
+@@ -248,12 +254,15 @@
+     /* Destroy codec/queue and log stats outside tx_lock/rx_lock so tearing down
+      * AltAudio (101) never stalls an active MainHigh (102) QSA read or UDP RX. */
+     if(had_stream) {
++#if ENABLE_LOGGING
+         struct cp_audio_queue_stats st;
+         cp_audio_queue_get_stats(old_queue, &st);
+         unsigned gap_ms = old_rate ? (unsigned)(((uint64_t)st.gap_frames * 1000u) / old_rate) : 0u;
+-        LOG_INFO(LOG_MODULE,"stream stats format=%#llx resets=%u late_drops=%u reanchors=%u gaps=%u gap_ms=%u empty=%u max_lead_ms=%u",
++        LOG_INFO(LOG_MODULE,"stream stats format=%#llx resets=%u late_drops=%u reanchors=%u gaps=%u gap_ms=%u empty=%u max_lead_ms=%u queued_ms=%u tail_silence_ms=%lld",
+                  (unsigned long long)old_format,st.resets,st.late_drops,st.reanchors,
+-                 st.gap_events,gap_ms,st.empty_events,st.max_lead_ms);
++                 st.gap_events,gap_ms,st.empty_events,st.max_lead_ms,
++                 st.queued_ms,st.had_audio?(long long)st.tail_silence_ms:-1LL);
++#endif
+         cp_audio_queue_destroy(old_queue);
+         cp_audio_codec_destroy(old_encoder);
+     }
 diff --git a/hook/wireless/build_faad2.py b/hook/wireless/build_faad2.py
 new file mode 100644
 --- /dev/null
@@ -1844,7 +2715,71 @@ new file mode 100644
 diff --git a/hook/wireless/media.c b/hook/wireless/media.c
 --- a/hook/wireless/media.c
 +++ b/hook/wireless/media.c
-@@ -476,16 +476,26 @@
+@@ -212,42 +212,30 @@
+ /* media_lock held; static slots stay addressable even after their owner died. */
+ static int media_matches(struct media_ticket t)
+ { return t.session && t.session->owner && t.session->generation==t.generation; }
+-uint64_t cp_media_audio_format(void *jitter)
+-{
+-    uint64_t format=0;
++int cp_media_audio_lookup(void *jitter, struct cp_media_audio_info *out)
++{
++    int found=0;
+     unsigned i,j;
++    if(out)memset(out,0,sizeof(*out));
++    if(!jitter || !out)return 0;
+     pthread_mutex_lock(&media_lock);
+-    for(i=0;i<SESSIONS;++i)if(sessions[i].owner)for(j=0;j<2;++j)
+-        if(sessions[i].streams[j].active &&
+-           (uint8_t *)sessions[i].session+(j?S_ALT:S_MAIN)+32==(uint8_t *)jitter)
+-            format=sessions[i].streams[j].audio_format;
++    for(i=0;i<SESSIONS && !found;++i) {
++        if(!sessions[i].owner || sessions[i].retired || !sessions[i].session)continue;
++        for(j=0;j<2;++j) {
++            const struct media_stream *s=&sessions[i].streams[j];
++            if(s->active &&
++               (uint8_t *)sessions[i].session+(j?S_ALT:S_MAIN)+32==(uint8_t *)jitter) {
++                out->format=s->audio_format;
++                out->latency_ms=s->audio_latency_ms;
++                out->is_alt=(j==1);
++                out->is_main_high=(j==0 && s->wire_type==102);
++                found=1;
++                break;
++            }
++        }
++    }
+     pthread_mutex_unlock(&media_lock);
+-    return format;
+-}
+-unsigned cp_media_audio_latency(void *jitter)
+-{
+-    unsigned latency=0;
+-    unsigned i,j;
+-    pthread_mutex_lock(&media_lock);
+-    for(i=0;i<SESSIONS;++i)if(sessions[i].owner)for(j=0;j<2;++j)
+-        if(sessions[i].streams[j].active &&
+-           (uint8_t *)sessions[i].session+(j?S_ALT:S_MAIN)+32==(uint8_t *)jitter)
+-            latency=sessions[i].streams[j].audio_latency_ms;
+-    pthread_mutex_unlock(&media_lock);
+-    return latency;
+-}
+-int cp_media_audio_is_alt(void *jitter)
+-{
+-    int alt=0;
+-    unsigned i;
+-    pthread_mutex_lock(&media_lock);
+-    for(i=0;i<SESSIONS;++i)if(sessions[i].owner && sessions[i].streams[1].active &&
+-        (uint8_t *)sessions[i].session+S_ALT+32==(uint8_t *)jitter) {
+-        alt=1;
+-        break;
+-    }
+-    pthread_mutex_unlock(&media_lock);
+-    return alt;
++    return found;
+ }
+ static int slot_for(int type) {
+ #ifdef CARPLAY_WIRELESS_ALT
+@@ -476,16 +464,26 @@
  void cp_media_teardown_request(void *session,void *request,int reason)
  {
      (void)reason;
@@ -1856,9 +2791,6 @@ diff --git a/hook/wireless/media.c b/hook/wireless/media.c
 -        void *array=stream_array(request);long n=array?cf.count(array):0;
 -        for(long i=0;i<n;++i){void *desc=cf.at(array,i);
 -            if(number(desc,"type",NULL)==102)set_number(desc,"type",100);
--        }
--    }
--    pthread_mutex_unlock(&media_lock);
 +    if(m){
 +        if(!request){
 +            stop_screen=1;
@@ -1872,14 +2804,14 @@ diff --git a/hook/wireless/media.c b/hook/wireless/media.c
 +                   m->streams[0].active && m->streams[0].wire_type==102)
 +                    set_number(desc,"type",100);
 +            }
-+        }
-+    }
-+    pthread_mutex_unlock(&media_lock);
+         }
+     }
+     pthread_mutex_unlock(&media_lock);
 +    if(stop_screen)(void)cp_media_shutdown_screen(session);
  }
  static void destroy_mh_controls(cp_mainhigh_control **list, unsigned count)
  {
-@@ -630,7 +640,9 @@
+@@ -630,7 +628,9 @@
   * processing, decoder selection, and render callbacks. No TCP proxy/thread. */
  typedef int (*net_read_fn)(void *,size_t,size_t,void *,size_t *,int,int);
  struct screen_reader {
@@ -1889,7 +2821,7 @@ diff --git a/hook/wireless/media.c b/hook/wireless/media.c
      uint8_t key[32],aad[128];uint64_t nonce;
      size_t body;int encrypted;
      uint64_t win_start_ns, last_frame_ns;
-@@ -650,12 +662,46 @@
+@@ -650,12 +650,46 @@
   * per-read lookup must not wait behind media_lock's audio decode/encode/send.
   * Registration/removal lock order is media_lock -> screen_readers_lock. */
  static pthread_mutex_t screen_readers_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1938,7 +2870,7 @@ diff --git a/hook/wireless/media.c b/hook/wireless/media.c
  }
  static int screen_read(void *net,size_t min,size_t max,void *buffer,size_t *length,int flags,int timeout)
  {
-@@ -746,34 +792,35 @@
+@@ -746,34 +780,35 @@
      if(!libc.screen_process)return kUnsupportedErr;
      memset(&r,0,sizeof(r));
      pthread_mutex_lock(&media_lock);
@@ -1992,7 +2924,25 @@ diff --git a/hook/wireless/media.c b/hook/wireless/media.c
 diff --git a/hook/wireless/media.h b/hook/wireless/media.h
 --- a/hook/wireless/media.h
 +++ b/hook/wireless/media.h
-@@ -16,6 +16,7 @@
+@@ -4,9 +4,14 @@
+ #include "../framework/hook_framework.h"
+ int cp_media_enabled(void);
+ int cp_media_available(void);
+-uint64_t cp_media_audio_format(void *jitter);
+-unsigned cp_media_audio_latency(void *jitter);
+-int cp_media_audio_is_alt(void *jitter);
++struct cp_media_audio_info {
++    uint64_t format;
++    unsigned latency_ms;
++    int is_alt;
++    int is_main_high;
++};
++/* Atomic snapshot of the active (non-retired) wireless audio stream owning jitter. */
++int cp_media_audio_lookup(void *jitter, struct cp_media_audio_info *out);
+ #ifdef CARPLAY_WIRELESS_ALT
+ int cp_media_alt_available(void);
+ int cp_media_alt_claim(void *session, uint64_t connection_id, uint8_t key[32]);
+@@ -16,6 +21,7 @@
  void cp_media_setup_response(hook_setup_ctx_t *setup);
  void cp_media_teardown_request(void *session,void *request,int reason);
  void cp_media_teardown(void *session, void *request, int reason);
@@ -3206,6 +4156,250 @@ new file mode 100644
 +        watcher = t;
 +    }
 +}
+diff --git a/java_patch_mu1340/src/com/luka/carplay/connectivity/Mu1340HotspotErrorGuard.java b/java_patch_mu1340/src/com/luka/carplay/connectivity/Mu1340HotspotErrorGuard.java
+new file mode 100644
+--- /dev/null
++++ b/java_patch_mu1340/src/com/luka/carplay/connectivity/Mu1340HotspotErrorGuard.java
+@@ -0,0 +1,239 @@
++/*
++ * Hotspot SIM popup guard, MU1340 (Audi R8) variant of upstream's CarPlayWlanGuard.shouldSuppressHotspotError
++ * (java_patch_mu1340).
++ *
++ * Wireless CarPlay keeps the MMI's Wi-Fi hotspot up. On a car without a SIM, an iPhone joining it for CarPlay makes
++ * the stock connectivity raise its online check (ConnectedClientList -> IOnline.wlanHotspotActive(true) ->
++ * ApplicationErrorHandlerHotspot -> ErrorHandler.showPopup(2500004)): "Note - Data service not available. Please
++ * insert a SIM card. [OK]" on every (re)join, holding the projection key until dismissed. The replaced
++ * ApplicationErrorHandlerHotspot asks this guard in errorSuppressed(int), as upstream's asks its WLAN guard.
++ *
++ * Upstream decides with its settings screen and DSIWLAN tracking, which the R8 port does not carry. Here the
++ * hotspot's errors are suppressed while all of these hold:
++ *   - wireless CarPlay is installed: the package's daemon, /mnt/app/root/hooks/wireless-daemon;
++ *   - it is enabled: SI's policy store, /mnt/persist/carplay/wireless_policy.conf, has no wireless=0 (the last
++ *     wireless= line counts; no file or no line: enabled, as SI and the daemon read it);
++ *   - Car Wi-Fi Internet is off: the daemon's persisted setting, /mnt/persist/carplay/wifi_internet, does not say
++ *     1/true/on (wifi_ie.rs parse_wifi_internet_setting; no file or anything else: off).
++ * Otherwise the stock check applies unchanged. The Audi connect, navigation and phone SIM dialogs have their own
++ * handlers and are not affected.
++ *
++ * The answer is kept for CACHE_MS. The files are small, regular files only, read outside the lock, so the HMI's
++ * error handler stays cheap and never waits on anything else; nothing is thrown. Each error code is logged once per
++ * answer. Java 1.4 / Foundation 1.1.
++ */
++package com.luka.carplay.connectivity;
++
++import com.luka.carplay.framework.Log;
++
++import java.io.File;
++import java.io.FileInputStream;
++
++public final class Mu1340HotspotErrorGuard {
++    private static final String TAG = "HotspotGuard";
++    public static final String DAEMON_FILE = "/mnt/app/root/hooks/wireless-daemon";
++    public static final String POLICY_FILE = "/mnt/persist/carplay/wireless_policy.conf";
++    public static final String WIFI_INTERNET_FILE = "/mnt/persist/carplay/wifi_internet";
++    static final long CACHE_MS = 5000L;
++    /* SI writes at most 2 KiB of policy, the daemon "0" or "1" and a newline */
++    static final int MAX_FILE_BYTES = 4096;
++
++    static final int SUPPRESS = 0;
++    static final int NOT_INSTALLED = 1;
++    static final int DISABLED = 2;
++    static final int WIFI_INTERNET_ON = 3;
++
++    private static final Object LOCK = new Object();
++    private static String daemonFile = DAEMON_FILE;
++    private static String policyFile = POLICY_FILE;
++    private static String wifiInternetFile = WIFI_INTERNET_FILE;
++    private static boolean cached;
++    private static long cachedAtMs;
++    private static int cachedAnswer = -1;
++    /* one bit per error code (mod 32) logged since the answer last changed */
++    private static int loggedErrors;
++
++    private Mu1340HotspotErrorGuard() {}
++
++    /** True when the stock hotspot error ERROR_WLAN must not raise the online check popup. */
++    public static boolean shouldSuppressHotspotError(int errorWlan) {
++        int answer;
++        try {
++            answer = answer();
++        } catch (Throwable t) {
++            Log.w(TAG, "Hotspot guard failed; keeping the stock popup", t);
++            return false;
++        }
++        try {
++            log(answer, errorWlan);
++        } catch (Throwable ignored) {
++            Log.w(TAG, "Hotspot guard diagnostic failed", ignored);
++        }
++        return answer == SUPPRESS;
++    }
++
++    /** SUPPRESS or the reason the stock check applies; from the files at most every CACHE_MS. */
++    static int answer() {
++        long now;
++        String daemon;
++        String policy;
++        String wifiInternet;
++        synchronized (LOCK) {
++            now = System.currentTimeMillis();
++            if (cached && now >= cachedAtMs && now - cachedAtMs < CACHE_MS) {
++                return cachedAnswer;
++            }
++            daemon = daemonFile;
++            policy = policyFile;
++            wifiInternet = wifiInternetFile;
++        }
++        int answer = evaluate(daemon, policy, wifiInternet);
++        synchronized (LOCK) {
++            if (answer != cachedAnswer) {
++                loggedErrors = 0;
++            }
++            cachedAnswer = answer;
++            cachedAtMs = now;
++            cached = true;
++        }
++        return answer;
++    }
++
++    static int evaluate(String daemon, String policy, String wifiInternet) {
++        if (!isRegularFile(daemon)) {
++            return NOT_INSTALLED;
++        }
++        if (!isWirelessEnabled(read(policy))) {
++            return DISABLED;
++        }
++        if (isWifiInternetOn(read(wifiInternet))) {
++            return WIFI_INTERNET_ON;
++        }
++        return SUPPRESS;
++    }
++
++    /** SI's policy store (si_policy.c; recovery.rs read_policy): the last wireless= line, enabled unless its value is
++     * "0"; no store or no line: enabled. */
++    static boolean isWirelessEnabled(String policy) {
++        if (policy == null) {
++            return true;
++        }
++        boolean enabled = true;
++        int start = 0;
++        while (start < policy.length()) {
++            int end = policy.indexOf('\n', start);
++            if (end < 0) {
++                end = policy.length();
++            }
++            String line = policy.substring(start, end).trim();
++            if (line.startsWith("wireless=")) {
++                enabled = !"0".equals(line.substring("wireless=".length()));
++            }
++            start = end + 1;
++        }
++        return enabled;
++    }
++
++    /** wifi_ie.rs parse_wifi_internet_setting: the whole text 1/true/on or 0/false/off, else the first
++     * wifi_internet= line decides; true only for an explicit on. */
++    static boolean isWifiInternetOn(String text) {
++        if (text == null) {
++            return false;
++        }
++        String all = text.trim();
++        if (isOn(all)) {
++            return true;
++        }
++        if ("0".equals(all) || "false".equals(all) || "off".equals(all)) {
++            return false;
++        }
++        int start = 0;
++        while (start < text.length()) {
++            int end = text.indexOf('\n', start);
++            if (end < 0) {
++                end = text.length();
++            }
++            String line = text.substring(start, end).trim();
++            if (line.startsWith("wifi_internet=")) {
++                return isOn(line.substring("wifi_internet=".length()).trim());
++            }
++            start = end + 1;
++        }
++        return false;
++    }
++
++    private static boolean isOn(String value) {
++        return "1".equals(value) || "true".equals(value) || "on".equals(value);
++    }
++
++    private static boolean isRegularFile(String path) {
++        try {
++            return path != null && new File(path).isFile();
++        } catch (Throwable t) {
++            Log.w(TAG, "Cannot inspect hotspot setting " + path, t);
++            return false;
++        }
++    }
++
++    /** The first MAX_FILE_BYTES of the regular file PATH as ISO-8859-1, or null when it cannot be read. */
++    static String read(String path) {
++        if (!isRegularFile(path)) {
++            return null;
++        }
++        FileInputStream in = null;
++        try {
++            in = new FileInputStream(path);
++            byte[] bytes = new byte[MAX_FILE_BYTES];
++            int length = 0;
++            while (length < bytes.length) {
++                int n = in.read(bytes, length, bytes.length - length);
++                if (n < 0) {
++                    break;
++                }
++                length += n;
++            }
++            char[] text = new char[length];
++            for (int i = 0; i < length; i++) {
++                text[i] = (char) (bytes[i] & 0xFF);
++            }
++            return new String(text);
++        } catch (Throwable t) {
++            throw new IllegalStateException("Cannot read hotspot setting " + path + ": " + t);
++        } finally {
++            if (in != null) {
++                try {
++                    in.close();
++                } catch (Throwable error) {
++                    Log.w(TAG, "Cannot close hotspot setting " + path, error);
++                }
++            }
++        }
++    }
++
++    private static void log(int answer, int errorWlan) {
++        int bit = 1 << (errorWlan & 31);
++        synchronized (LOCK) {
++            if ((loggedErrors & bit) != 0) {
++                return;
++            }
++            loggedErrors |= bit;
++        }
++        if (answer == SUPPRESS) {
++            Log.i(TAG, "suppressing unsolicited Wi-Fi hotspot error " + errorWlan
++                + " (wireless CarPlay installed and enabled, Car Wi-Fi Internet off)");
++        } else {
++            Log.i(TAG, "Wi-Fi hotspot error " + errorWlan + " left to the stock popup: " + reason(answer));
++        }
++    }
++
++    private static String reason(int answer) {
++        if (answer == NOT_INSTALLED) {
++            return "wireless CarPlay not installed (no " + DAEMON_FILE + ")";
++        }
++        if (answer == DISABLED) {
++            return "wireless CarPlay disabled (wireless=0 in " + POLICY_FILE + ")";
++        }
++        return "Car Wi-Fi Internet on (" + WIFI_INTERNET_FILE + ")";
++    }
++
++}
 diff --git a/java_patch_mu1340/src/com/luka/carplay/connectivity/WirelessPhoneRows.java b/java_patch_mu1340/src/com/luka/carplay/connectivity/WirelessPhoneRows.java
 new file mode 100644
 --- /dev/null
@@ -4012,6 +5206,171 @@ new file mode 100644
 +        if (old.exists()) old.delete();
 +        if (current.exists()) current.renameTo(old);
 +    }
++}
+diff --git a/java_patch_mu1340/src/de/audi/app/data/core/online/ApplicationErrorHandlerHotspot.java b/java_patch_mu1340/src/de/audi/app/data/core/online/ApplicationErrorHandlerHotspot.java
+new file mode 100644
+--- /dev/null
++++ b/java_patch_mu1340/src/de/audi/app/data/core/online/ApplicationErrorHandlerHotspot.java
+@@ -0,0 +1,160 @@
++package de.audi.app.data.core.online;
++
++import com.luka.carplay.connectivity.Mu1340HotspotErrorGuard;
++import de.audi.atip.timer.Timer;
++import de.audi.atip.timer.TimerListener;
++
++/**
++ * The unit's own ApplicationErrorHandlerHotspot (MHI2_ER_AU62x_P5099_MU1340; byte for byte MU1316's, MU1329's and
++ * MU1003's, as upstream's copy), unchanged except errorSuppressed(int): luka-dev/mib2q-carplay-rgi's suppression of
++ * the unsolicited hotspot SIM popup ("Data service not available. Please insert a SIM card.", online check popup
++ * 2500004) while wireless CarPlay keeps the MMI's hotspot up and Car Wi-Fi Internet is off, decided on the R8 by
++ * Mu1340HotspotErrorGuard. Built in the decompiler's form; the built class, decompiled again, equals the unit's in
++ * every other member (scripts/check_mu1340_stock_class.py).
++ */
++class ApplicationErrorHandlerHotspot extends AbstractApplicationErrorHandler implements TimerListener {
++   private static final String TIMER_NAME = "ErrorHandlerHotspotTimer";
++   private static final long TIMER_DELAY = 30000L;
++   private final AnnoyingOrange orange;
++   private final Timer wlanTimer;
++   private boolean isActive = false;
++   private int errorWlan = 0;
++   private boolean errorShown = false;
++   private boolean isErrorStable = false;
++   private boolean roamingDeactivatedShown = false;
++
++   private static final boolean isError(int var0) {
++      switch (var0) {
++         case 0:
++         case 16:
++         case 17:
++         case 19:
++         case 20:
++         case 21:
++         case 22:
++         default:
++            return false;
++         case 1:
++         case 2:
++         case 3:
++         case 4:
++         case 5:
++         case 6:
++         case 7:
++         case 8:
++         case 9:
++         case 10:
++         case 11:
++         case 12:
++         case 13:
++         case 14:
++         case 15:
++         case 18:
++            return true;
++      }
++   }
++
++   private static final boolean isStableError(int var0) {
++      switch (var0) {
++         case 0:
++         case 1:
++         case 2:
++         case 3:
++         case 4:
++         case 5:
++         case 10:
++         case 11:
++         case 12:
++         case 13:
++         case 16:
++         case 17:
++         case 18:
++         case 19:
++         case 20:
++         case 21:
++         case 22:
++         default:
++            return false;
++         case 6:
++         case 7:
++         case 8:
++         case 9:
++         case 14:
++         case 15:
++            return true;
++      }
++   }
++
++   ApplicationErrorHandlerHotspot(AnnoyingOrange var1) {
++      this.orange = var1;
++      this.wlanTimer = new Timer("ErrorHandlerHotspotTimer", 30000L, true, this);
++   }
++
++   void updateErrorState(int var1, int var2) {
++      this.wlanTimer.cancel();
++      this.errorWlan = var2;
++      this.errorShown = false;
++      this.isErrorStable = isStableError(var2);
++      if (!this.isErrorStable) {
++         this.wlanTimer.start();
++      }
++
++      if (var2 != 0 && var2 != 16 && var2 != 18) {
++         this.roamingDeactivatedShown = false;
++      }
++   }
++
++   void updateApplicationState(int var1, boolean var2, boolean var3) {
++      this.isActive = var2 && var1 != 3 && var1 != 4;
++   }
++
++   void notifyErrorShown(int var1, int var2) {
++      boolean var3 = this.errorWlan == var2 && var2 != 14;
++      this.errorShown = var1 != 1 && !var3 ? this.errorShown : true;
++      if (var2 == 18) {
++         this.roamingDeactivatedShown = true;
++      }
++   }
++
++   boolean isActionRequired() {
++      return this.isActive
++         && isError(this.errorWlan)
++         && !this.errorShown
++         && this.isErrorStable
++         && this.orange.isStartupOverAndClampOn()
++         && !this.isReconnectBlocking()
++         && !this.errorSuppressed(this.errorWlan);
++   }
++
++   private boolean isReconnectBlocking() {
++      return !isStableError(this.errorWlan) && this.orange.isReconnect();
++   }
++
++   private boolean errorSuppressed(int var1) {
++      /* CarPlay (MU1340): an iPhone joining the hotspot for wireless CarPlay raises no SIM popup while Car Wi-Fi
++       * Internet is off; a failure keeps the stock check */
++      try {
++         if (Mu1340HotspotErrorGuard.shouldSuppressHotspotError(var1)) {
++            return true;
++         }
++      } catch (Throwable var3) {
++         com.luka.carplay.framework.Log.w("HotspotGuard", "Hotspot handler guard failed", var3);
++      }
++
++      return var1 == 18 && this.roamingDeactivatedShown;
++   }
++
++   void roamingSettingDeactivatedByUser() {
++      this.roamingDeactivatedShown = true;
++   }
++
++   public void fireTimer(Timer var1) {
++      if ("ErrorHandlerHotspotTimer".equals(var1.getName())) {
++         this.isErrorStable = true;
++         this.orange.retriggerErrorPresentation();
++      }
++   }
++
++   public void cancelTimer(Timer var1) {
++   }
 +}
 diff --git a/java_patch_mu1340/src/de/audi/app/terminalmode/device/TMDeviceFactory.java b/java_patch_mu1340/src/de/audi/app/terminalmode/device/TMDeviceFactory.java
 new file mode 100644
@@ -5314,33 +6673,71 @@ new file mode 100755
 diff --git a/scripts/build_hook_common.sh b/scripts/build_hook_common.sh
 --- a/scripts/build_hook_common.sh
 +++ b/scripts/build_hook_common.sh
-@@ -44,0 +45,6 @@
+@@ -42,6 +42,15 @@
+   # audio; no QSA/AirPlay audio interposers, no libcarplay_apac.so).
+   local HOOK_AUDIO="${HOOK_AUDIO:-1}"
+   local HOOK_WIRELESS="${HOOK_WIRELESS:-0}"
 +  # AAC-LC decoder behind spa_aac_codec_api(): the unit's Cinemo (MHI2Q) or pinned FAAD2
 +  # (units without Cinemo, e.g. MHI2 MU1340).
 +  local HOOK_AAC_BACKEND="${HOOK_AAC_BACKEND:-cinemo}"
 +  # HOOK_NVAUDIO_SURROUND=1 (MHI2 MU1340 only, with HOOK_AUDIO=0): CarPlay media in 5.1 through libnvaudio
 +  # (audio/nvaudio_surround.c, the SCENE upmix on the unit's own MPL5 port and TDM header).
 +  local HOOK_NVAUDIO_SURROUND="${HOOK_NVAUDIO_SURROUND:-0}"
-@@ -59,0 +66,5 @@
++  # HOOK_NVSS_WINDOW=1 (MHI2 MU1340, Tegra): the screen's libnvss_video layer starts hidden and follows the
++  # displaymanager, so the cluster map's layer can share the display window (altscreen/nvss_window.c).
++  local HOOK_NVSS_WINDOW="${HOOK_NVSS_WINDOW:-0}"
+   local WIRELESS_ALT_QEMU="${WIRELESS_ALT_QEMU:-0}"
+   local HTTP210_LAB="${HTTP210_LAB:-0}"
+   [[ "$HTTP210_LAB" == "0" || "$HTTP210_LAB" == "1" ]] || { echo "Invalid HTTP210_LAB (0|1)"; return 1; }
+@@ -57,6 +66,12 @@
+   [[ "$ALTSCREEN_PACE_TRACE" == "0" || "$ALTSCREEN_PACE_TRACE" == "1" ]] || { echo "Invalid ALTSCREEN_PACE_TRACE=$ALTSCREEN_PACE_TRACE (0|1)"; return 1; }
+   [[ "$HOOK_AUDIO" == "0" || "$HOOK_AUDIO" == "1" ]] || { echo "Invalid HOOK_AUDIO=$HOOK_AUDIO (0|1)"; return 1; }
+   [[ "$HOOK_WIRELESS" == "0" || "$HOOK_WIRELESS" == "1" ]] || { echo "Invalid HOOK_WIRELESS=$HOOK_WIRELESS (0|1)"; return 1; }
 +  [[ "$HOOK_AAC_BACKEND" == "cinemo" || "$HOOK_AAC_BACKEND" == "faad2" ]] || { echo "Invalid HOOK_AAC_BACKEND=$HOOK_AAC_BACKEND (cinemo|faad2)"; return 1; }
 +  [[ "$HOOK_NVAUDIO_SURROUND" == "0" || "$HOOK_NVAUDIO_SURROUND" == "1" ]] || { echo "Invalid HOOK_NVAUDIO_SURROUND=$HOOK_NVAUDIO_SURROUND (0|1)"; return 1; }
 +  if [ "$HOOK_NVAUDIO_SURROUND" = "1" ] && [ "$HOOK_AUDIO" != "0" ]; then
 +      echo "HOOK_NVAUDIO_SURROUND requires HOOK_AUDIO=0 (it is the Tegra/libnvaudio path)"; return 1
 +  fi
-@@ -87,0 +99,5 @@
++  [[ "$HOOK_NVSS_WINDOW" == "0" || "$HOOK_NVSS_WINDOW" == "1" ]] || { echo "Invalid HOOK_NVSS_WINDOW=$HOOK_NVSS_WINDOW (0|1)"; return 1; }
+   [[ "$WIRELESS_ALT_QEMU" == "0" || "$WIRELESS_ALT_QEMU" == "1" ]] || { echo "Invalid WIRELESS_ALT_QEMU (0|1)"; return 1; }
+   if [ "$WIRELESS_ALT_QEMU" = "1" ]; then
+       [ "$HOOK_WIRELESS" = "1" ] || { echo "WIRELESS_ALT_QEMU requires HOOK_WIRELESS=1"; return 1; }
+@@ -85,12 +100,18 @@
+       QNX_TOOLCHAIN_VARIANT="$QNX_TOOLCHAIN_VARIANT" python3 "$PROJECT_DIR/hook/wireless/build_opus.py" || return 1
+       cp "$PROJECT_DIR/build/wireless-codecs/opus-1.5.2/COPYING" "$PROJECT_DIR/$OUTDIR_REL/opus-LICENSE.txt" || return 1
+   fi
 +  if [ "$HOOK_AAC_BACKEND" = "faad2" ]; then
 +      QNX_TOOLCHAIN_VARIANT="$QNX_TOOLCHAIN_VARIANT" python3 "$PROJECT_DIR/hook/wireless/build_faad2.py" || return 1
 +      cp "$PROJECT_DIR/build/wireless-codecs/faad2-2.11.1/COPYING" "$PROJECT_DIR/$OUTDIR_REL/faad2-LICENSE.txt" || return 1
 +      echo "AAC-LC backend: FAAD2 (no Cinemo)"
 +  fi
-@@ -93,0 +110 @@
+   if [ "$HOOK_AUDIO" == "0" ]; then
+       CFLAGS_EXTRA="$CFLAGS_EXTRA -DHOOK_AUDIO=0"
+       echo "Type-103 audio module EXCLUDED (stock CarPlay audio, no libcarplay_apac.so)"
+   else
+       echo "Stereo upmix renderer: scene"
+   fi
 +  [ "$HOOK_NVAUDIO_SURROUND" == "1" ] && echo "CarPlay media 5.1 through libnvaudio: scene (MPL5)"
-@@ -132,0 +150,2 @@
+   [ "$TRACE_ONLY" == "1" ] && CFLAGS_EXTRA="$CFLAGS_EXTRA -DENABLE_LOGGING=0" && echo "Trace build: normal hook log compiled out"
+   [ "$AUDIO_STATE_TRACE" == "1" ] && CFLAGS_EXTRA="$CFLAGS_EXTRA -DENABLE_STATE_TRACE=1" && echo "Compact lifecycle trace ENABLED"
+   [ "$ALTSCREEN_PACE_TRACE" == "1" ] && CFLAGS_EXTRA="$CFLAGS_EXTRA -DENABLE_ALTSCREEN_PACE_TRACE=1" && echo "Stream-111 pacing trace ENABLED (no media capture)"
+@@ -130,6 +151,9 @@
+ 
+     HOOK_AUDIO='"$HOOK_AUDIO"'
+     HOOK_WIRELESS='"$HOOK_WIRELESS"'
 +    HOOK_AAC_BACKEND='"$HOOK_AAC_BACKEND"'
 +    HOOK_NVAUDIO_SURROUND='"$HOOK_NVAUDIO_SURROUND"'
-@@ -175,2 +194,9 @@
++    HOOK_NVSS_WINDOW='"$HOOK_NVSS_WINDOW"'
+     EXTRA_OBJS=""; EXTRA_CC=""
+ 
+     if [ "$HOOK_AUDIO" = "1" ]; then
+@@ -172,8 +196,16 @@
+         WIRELESS_LIB="/src/build/wireless-sdk/libwireless_pairing.a /src/build/wireless-codecs/opus-qnx/.libs/libopus.a -lbacktrace"
+         [ "$HOOK_AUDIO" = "1" ] || SRCS="$SRCS audio/aac_bridge.c"
+     fi
 -    if [ "$HOOK_AUDIO" = "1" ]; then
 -        SRCS="$SRCS $AUDIO_SRCS"
++    [ "$HOOK_NVSS_WINDOW" = "1" ] && SRCS="$SRCS altscreen/nvss_window.c"
 +    if [ "$HOOK_AAC_BACKEND" = "faad2" ]; then
 +        SRCS=$(echo "$SRCS" | sed "s#audio/aac_bridge\.c#audio/aac_faad2.c#")
 +        AUDIO_SRCS=$(echo "$AUDIO_SRCS" | sed "s#audio/aac_bridge\.c#audio/aac_faad2.c#")
@@ -5350,23 +6747,45 @@ diff --git a/scripts/build_hook_common.sh b/scripts/build_hook_common.sh
 +    if [ "$HOOK_AUDIO" = "1" ] || [ "$HOOK_NVAUDIO_SURROUND" = "1" ]; then
 +        [ "$HOOK_AUDIO" = "1" ] && SRCS="$SRCS $AUDIO_SRCS"
 +        [ "$HOOK_NVAUDIO_SURROUND" = "1" ] && SRCS="$SRCS audio/nvaudio_surround.c"
-@@ -216,0 +243,6 @@
+         # The upmix DSP gets its own optimisation flags (scripts/apac_flags.sh).
+         for f in '"$UPMIX_DSP_SRCS"'; do
+             o=$OBJ/dsp_$(basename "$f" .c).o
+@@ -214,6 +246,12 @@
+         [ "$n" = "5" ] || fail "QSA bridge exports=$n (expected open/params/setup/write/close)"
+     else
+         [ "$n" = "0" ] || fail "audio-less build still exports $n QSA symbols"
 +    fi
 +    n=$($NM -D $SO | grep -cE " T nvaudio_(pcm_open|set_pcm_info|create_metadata|pcm_write|pcm_close)$" || true)
 +    if [ "$HOOK_NVAUDIO_SURROUND" = "1" ]; then
 +        [ "$n" = "5" ] || fail "libnvaudio surround exports=$n (expected open/info/metadata/write/close)"
 +    else
 +        [ "$n" = "0" ] || fail "a build without the libnvaudio surround path exports $n nvaudio symbols"
-@@ -253,0 +286,5 @@
+     fi
+     n=$($NM -D $SO | grep -cE " T HID(RemotePlaybackFillReport|DevicePostReport)$" || true)
+     if [ "$TRACE_ENABLED" = "1" ]; then
+@@ -251,6 +289,15 @@
+         grep -v "^AirPlayAudioFormatToASBD$" /tmp/hook_exports_expected > /tmp/hook_exports_expected_noasbd
+         mv /tmp/hook_exports_expected_noasbd /tmp/hook_exports_expected
+     fi
 +    if [ "$HOOK_NVAUDIO_SURROUND" = "0" ]; then
 +        grep -vE "^nvaudio_(pcm_open|set_pcm_info|create_metadata|pcm_write|pcm_close)$" \
 +            /tmp/hook_exports_expected > /tmp/hook_exports_expected_nonvaudio
 +        mv /tmp/hook_exports_expected_nonvaudio /tmp/hook_exports_expected
 +    fi
++    if [ "$HOOK_NVSS_WINDOW" = "0" ]; then
++        grep -v "^NvSSVideoStreamConfigure$" /tmp/hook_exports_expected > /tmp/hook_exports_expected_nonvss
++        mv /tmp/hook_exports_expected_nonvss /tmp/hook_exports_expected
++    fi
+     if [ "$HOOK_WIRELESS" = "0" ]; then
+         grep -vE "^(RTPJitterBuffer(Init|Read|Free|Reset|PutBusyNode)|wireless_iap2_receive|wireless_iap2_outgoing|wireless_iap2_nmea|HTTPServerCreate|HTTPMessageReadMessage|SocketWriteData|carplay_wireless_copy_pairing_identity|carplay_wireless_receiver_ready|carplay_wireless_receiver_control|AirPlayGetFeatures|TXTRecordSetValue|HTTPServerSetDispatchQueue|HTTPClientCreateWithSocket|AirPlayReceiverSessionScreen_SetSecurityInfo|AirPlayReceiverSessionScreen_ProcessFrames|SocketRecvFrom|sendto|close|kill|bind|CFObjectSetPropertyCString|_ZnwjRKSt9nothrow_t|_ZdlPv|AirPlayReceiverServerCreate|AirPlayReceiverServerSetDelegate|DNSServiceRegister)$" \
+             /tmp/hook_exports_expected > /tmp/hook_exports_expected_nowireless
 diff --git a/scripts/build_hook_wireless.sh b/scripts/build_hook_wireless.sh
 --- a/scripts/build_hook_wireless.sh
 +++ b/scripts/build_hook_wireless.sh
-@@ -8 +8,6 @@
+@@ -5,9 +5,15 @@
+ # build/wireless/libcarplay_hook.so. Every wireless part is inert unless the
+ # owner helper exported CARPLAY_DIO_OWNER_MODE=wireless. No install or HU access.
+ set -e
 -[ "$#" -eq 0 ] || { echo "usage: ./scripts/build_hook_wireless.sh"; exit 2; }
 +# --mu1340: MHI2 MU1340 (no Cinemo, no type-103 audio path): AAC-LC through pinned FAAD2 and CarPlay
 +# media in 5.1 through libnvaudio (audio/nvaudio_surround.c), output build/wireless-mu1340, with the
@@ -5374,15 +6793,18 @@ diff --git a/scripts/build_hook_wireless.sh b/scripts/build_hook_wireless.sh
 +[ "$#" = 1 ] && [ "$1" = --mu1340 ] || {
 +    echo "usage: ./scripts/build_hook_wireless.sh --mu1340" >&2; exit 2;
 +}
-@@ -10 +15,2 @@
+ . "$(cd "$(dirname "$0")" && pwd)/build_hook_common.sh"
 -HOOK_WIRELESS=1 OUTDIR_REL=build/wireless carplay_build_hook
-+HOOK_WIRELESS=1 HOOK_AUDIO=0 HOOK_AAC_BACKEND=faad2 HOOK_NVAUDIO_SURROUND=1 OUTDIR_REL=build/wireless-mu1340 carplay_build_hook
++HOOK_WIRELESS=1 HOOK_AUDIO=0 HOOK_AAC_BACKEND=faad2 HOOK_NVAUDIO_SURROUND=1 HOOK_NVSS_WINDOW=1 OUTDIR_REL=build/wireless-mu1340 carplay_build_hook
 +"$(cd "$(dirname "$0")" && pwd)/build_altscreen_tegra.sh" build/wireless-mu1340
+ 
+ # carplay_build_hook already proved the exact export allowlist, emutls=0 and a
+ # compiler-only .init_array. The checks below are specific to the merged
 diff --git a/scripts/build_java_mu1340.sh b/scripts/build_java_mu1340.sh
 new file mode 100755
 --- /dev/null
 +++ b/scripts/build_java_mu1340.sh
-@@ -0,0 +1,190 @@
+@@ -0,0 +1,202 @@
 +#!/bin/bash
 +# CarPlay route guidance (RGI) for the HMI of MHI2_ER_AU62x_P5099_MU1340 (the Audi R8): carplay-rgi.jar.
 +#
@@ -5397,8 +6819,9 @@ new file mode 100755
 +# build-time edits of BAPBridge below. It compiles with ecj for Java 1.4 against the unit's own classes. Every
 +# class is then loaded and verified (-Xverify:all); upstream's build-support/JavaStockLinkageAudit.java checks every
 +# member the archive uses against the unit's classes and J9 class library (never the host JDK's) and every stock
-+# caller of the replaced ClusterService; and ClusterService, decompiled again, has to equal the unit's own in every
-+# member the port does not change (scripts/check_mu1340_stock_class.py). Equal inputs give equal bytes.
++# caller of the replaced stock classes; and each replaced stock class (STOCK_CLASSES: ClusterService,
++# ApplicationErrorHandlerHotspot), decompiled again, has to equal the unit's own in every member the port does not
++# change (scripts/check_mu1340_stock_class.py). Equal inputs give equal bytes.
 +# Needs docker (eclipse-temurin:8-jdk, eclipse-temurin:17-jdk) and python3.
 +set -euo pipefail
 +[ "$#" -eq 0 ] || { echo "usage: MU1340_LSD_JAR=... ECJ_JAR=... VINEFLOWER_JAR=... ./scripts/build_java_mu1340.sh" >&2; exit 2; }
@@ -5556,20 +6979,31 @@ new file mode 100755
 +    javac -nowarn -cp $ASM -d /out/audit /tools/JavaStockLinkageAudit.java
 +    java -Xmx2g -cp /out/audit:$ASM JavaStockLinkageAudit /out/carplay-rgi.jar /tools/lsd.jar' | sed 's/^/  /'
 +
-+echo "--- ClusterService against the unit's own (decompiled again)"
-+CS=de/audi/tghu/navi/app/cluster/ClusterService.class
++# The unit's classes the overlay replaces (java_patch_mu1340/src), each with its rules in check_mu1340_stock_class.py.
++STOCK_CLASSES=(
++    de/audi/tghu/navi/app/cluster/ClusterService
++    de/audi/app/data/core/online/ApplicationErrorHandlerHotspot
++)
++echo "--- replaced stock classes against the unit's own (decompiled again)"
 +mkdir -p "$OUT/stock-class/unit" "$OUT/stock-class/port" "$OUT/stock-class/unit-src" "$OUT/stock-class/port-src"
-+unzip -q -o "$LSD" "$CS" -d "$OUT/stock-class/unit"
-+mkdir -p "$OUT/stock-class/port/$(dirname "$CS")"
-+cp "$OUT/classes/$CS" "$OUT/stock-class/port/$CS"
++for class in "${STOCK_CLASSES[@]}"; do
++    unzip -q -o "$LSD" "$class.class" -d "$OUT/stock-class/unit"
++    mkdir -p "$OUT/stock-class/port/$(dirname "$class")"
++    cp "$OUT/classes/$class.class" "$OUT/stock-class/port/$class.class"
++done
 +docker run --rm --network none -v "$OUT:/out" -v "$VINEFLOWER:/tools/vineflower.jar:ro" -v "$LSD:/tools/lsd.jar:ro" \
 +    eclipse-temurin:17-jdk sh -c '
 +    set -e
-+    java -jar /tools/vineflower.jar -dgs=1 -e=/tools/lsd.jar /out/stock-class/unit/'"$CS"' /out/stock-class/unit-src > /dev/null
-+    java -jar /tools/vineflower.jar -dgs=1 -e=/tools/lsd.jar -e=/out/carplay-rgi.jar /out/stock-class/port/'"$CS"' \
-+        /out/stock-class/port-src > /dev/null'
-+python3 "$PROJECT_DIR/scripts/check_mu1340_stock_class.py" \
-+    "$OUT/stock-class/unit-src/ClusterService.java" "$OUT/stock-class/port-src/ClusterService.java"
++    for class in "$@"; do
++        java -jar /tools/vineflower.jar -dgs=1 -e=/tools/lsd.jar /out/stock-class/unit/$class.class \
++            /out/stock-class/unit-src > /dev/null
++        java -jar /tools/vineflower.jar -dgs=1 -e=/tools/lsd.jar -e=/out/carplay-rgi.jar \
++            /out/stock-class/port/$class.class /out/stock-class/port-src > /dev/null
++    done' sh "${STOCK_CLASSES[@]}"
++for class in "${STOCK_CLASSES[@]}"; do
++    python3 "$PROJECT_DIR/scripts/check_mu1340_stock_class.py" \
++        "$OUT/stock-class/unit-src/$(basename "$class").java" "$OUT/stock-class/port-src/$(basename "$class").java"
++done
 +
 +ls -l "$JAR"
 +shasum -a 256 "$JAR" 2>/dev/null || sha256sum "$JAR"
@@ -5577,17 +7011,21 @@ diff --git a/scripts/check_mu1340_stock_class.py b/scripts/check_mu1340_stock_cl
 new file mode 100644
 --- /dev/null
 +++ b/scripts/check_mu1340_stock_class.py
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,188 @@
 +#!/usr/bin/env python3
-+"""The MU1340 port's ClusterService, decompiled again, against the unit's own (both by Vineflower).
++"""A stock class the MU1340 port replaces, decompiled again, against the unit's own (both by Vineflower).
 +
 +    python3 scripts/check_mu1340_stock_class.py UNIT.java PORT.java
 +
-+java_patch_mu1340/src/de/audi/tghu/navi/app/cluster/ClusterService.java is the unit's class in the
-+decompiler's form with upstream's route-guidance changes. This check splits both decompilations into
-+members (fields, constructors, methods) and requires every member of the unit's class to be in the port
-+unchanged, except the ones the port changes (CHANGED), and the port to add only ADDED. Three things that
-+only the compiler or the decompiler's view of the class files changes are normalised first:
++The replaced classes of java_patch_mu1340/src are the unit's classes in the decompiler's form with upstream's
++changes (RULES, by the class both files declare):
++ - de/audi/tghu/navi/app/cluster/ClusterService.java: upstream's route-guidance changes;
++ - de/audi/app/data/core/online/ApplicationErrorHandlerHotspot.java: upstream's suppression of the unsolicited
++   hotspot SIM popup in errorSuppressed(int), decided by Mu1340HotspotErrorGuard.
++This check splits both decompilations into members (fields, constructors, methods) and requires every member
++of the unit's class to be in the port unchanged, except the ones the port changes ('changed'), and the port
++to add only 'added' (and only the imports of 'imports'). Three things that only the compiler or the
++decompiler's view of the class files changes are normalised first:
 + - nested stock types by their binary names (TripHandler$TripData, BAPDistanceFormatter$BAPDistance): the
 +   analysis jar has no InnerClasses records, so the port names them that way;
 + - local variable names (Vineflower names locals by slot, and ecj assigns slots in another order than the
@@ -5599,26 +7037,43 @@ new file mode 100644
 +import re
 +import sys
 +
-+# The port's route-guidance changes (upstream's, minus its altScreen ones).
-+CHANGED = {
-+    'public void setCombiBAPService(CombiBAPServiceNavi var1)',
-+    'public void updateRgActive(boolean var1)',
-+    'private void refreshRGIValid()',
++RULES = {
++    # The port's route-guidance changes (upstream's, minus its altScreen ones).
++    'ClusterService': {
++        'changed': {
++            'public void setCombiBAPService(CombiBAPServiceNavi var1)',
++            'public void updateRgActive(boolean var1)',
++            'private void refreshRGIValid()',
++        },
++        'added': {
++            'private final Object rgiStateLock',
++            'private volatile boolean carplayRgiActive',
++            'private boolean deferredNativeRgStop',
++            'public DSIResponseContainer getDSIResponseContainer()',
++            'public void triggerRefreshRGIValid()',
++            'public boolean isNativeRgActive()',
++            'public void setCarPlayRgiActive(boolean var1)',
++            'public CombiBAPServiceNavi getCombiBAPListenerCombiService()',
++            'public void setCombiBAPListenerCombiService(CombiBAPServiceNavi var1)',
++        },
++        'imports': {
++            'import de.audi.tghu.navi.app.command.DSIResponseContainer;',
++            'import com.luka.carplay.core.AltScreenNavStatusGate;',
++            'import com.luka.carplay.rgd.GatedCombiService;',
++        },
++    },
++    # Upstream's hotspot SIM popup suppression (errorSuppressed asks the R8's guard); nothing else.
++    'ApplicationErrorHandlerHotspot': {
++        'changed': {
++            'private boolean errorSuppressed(int var1)',
++        },
++        'added': set(),
++        'imports': {
++            'import com.luka.carplay.connectivity.Mu1340HotspotErrorGuard;',
++            'import com.luka.carplay.framework.Log;',
++        },
++    },
 +}
-+ADDED = {
-+    'private final Object rgiStateLock',
-+    'private volatile boolean carplayRgiActive',
-+    'private boolean deferredNativeRgStop',
-+    'public DSIResponseContainer getDSIResponseContainer()',
-+    'public void triggerRefreshRGIValid()',
-+    'public boolean isNativeRgActive()',
-+    'public void setCarPlayRgiActive(boolean var1)',
-+    'public CombiBAPServiceNavi getCombiBAPListenerCombiService()',
-+    'public void setCombiBAPListenerCombiService(CombiBAPServiceNavi var1)',
-+}
-+IMPORTS_ADDED = {'import de.audi.tghu.navi.app.command.DSIResponseContainer;',
-+                 'import com.luka.carplay.core.AltScreenNavStatusGate;',
-+                 'import com.luka.carplay.rgd.GatedCombiService;'}
 +
 +NESTED = [
 +    (re.compile(r'\bTripHandler\$TripData\b'), 'TripData'),
@@ -5647,10 +7102,16 @@ new file mode 100644
 +    return LOCAL.sub(lambda m: names.setdefault(m.group(0), 'v%d' % len(names)), member)
 +
 +
++CLASS = re.compile(r'^(?:(?:public|abstract|final)\s+)*class\s+(\w+)', re.M)
++
++
 +def split(text):
-+    """(imports, {key: member text}) of a decompiled top-level class."""
++    """(class name, imports, {key: member text}) of a decompiled top-level class."""
 +    imports = set(line.strip() for line in text.splitlines() if line.startswith('import '))
-+    start = text.index('{', re.search(r'^public class ', text, re.M).start())
++    declaration = CLASS.search(text)
++    if not declaration:
++        raise SystemExit('check_mu1340_stock_class: no top-level class')
++    start = text.index('{', declaration.start())
 +    body = text[start + 1:text.rstrip().rindex('}')]
 +    members = {}
 +    depth = 0
@@ -5681,7 +7142,7 @@ new file mode 100644
 +        i += 1
 +    if ''.join(current).strip():
 +        raise SystemExit('check_mu1340_stock_class: unparsed tail: ' + ''.join(current)[:200])
-+    return imports, members
++    return declaration.group(1), imports, members
 +
 +
 +def add(members, member):
@@ -5699,13 +7160,16 @@ new file mode 100644
 +
 +def main():
 +    unit_text, port_text = (normalise(open(path, encoding='utf-8').read()) for path in sys.argv[1:3])
-+    unit_imports, unit = split(unit_text)
-+    port_imports, port = split(port_text)
++    name, unit_imports, unit = split(unit_text)
++    port_name, port_imports, port = split(port_text)
++    if name != port_name or name not in RULES:
++        raise SystemExit('check_mu1340_stock_class: no rules for unit %s / port %s' % (name, port_name))
++    changed, added, imports_added = (RULES[name][part] for part in ('changed', 'added', 'imports'))
 +    problems = []
 +    for key in sorted(unit):
 +        if key not in port:
 +            problems.append('missing in the port: ' + key)
-+        elif key in CHANGED:
++        elif key in changed:
 +            if canonical(unit[key]) == canonical(port[key]):
 +                problems.append('expected a change, found none: ' + key)
 +        elif canonical(unit[key]) != canonical(port[key]):
@@ -5713,21 +7177,23 @@ new file mode 100644
 +                canonical(unit[key]).splitlines(), canonical(port[key]).splitlines(), 'unit', 'port',
 +                lineterm='', n=2))))
 +    for key in sorted(set(port) - set(unit)):
-+        if key not in ADDED:
++        if key not in added:
 +            problems.append('added, not expected: ' + key)
-+    for key in sorted(ADDED - set(port)):
++    for key in sorted(added - set(port)):
 +        problems.append('expected addition missing: ' + key)
-+    for line in sorted(port_imports - unit_imports - IMPORTS_ADDED):
++    for line in sorted(port_imports - unit_imports - imports_added):
 +        problems.append('import added: ' + line)
 +    for line in sorted(unit_imports - port_imports):
 +        problems.append('import dropped: ' + line)
++    for key in sorted(changed - set(unit)):
++        problems.append('changed member not in the unit\'s class: ' + key)
 +    if problems:
 +        print('\n'.join(problems))
-+        print('check_mu1340_stock_class: FAIL (%d)' % len(problems))
++        print('check_mu1340_stock_class: %s FAIL (%d)' % (name, len(problems)))
 +        return 1
-+    same = len(unit) - len(CHANGED)
-+    print('  ClusterService: %d of the unit\'s %d members unchanged, %d changed (%s), %d added'
-+          % (same, len(unit), len(CHANGED), ', '.join(sorted(k.split('(')[0].split()[-1] for k in CHANGED)),
++    same = len(unit) - len(changed)
++    print('  %s: %d of the unit\'s %d members unchanged, %d changed (%s), %d added'
++          % (name, same, len(unit), len(changed), ', '.join(sorted(k.split('(')[0].split()[-1] for k in changed)),
 +             len(port) - len(unit)))
 +    return 0
 +
@@ -5938,11 +7404,25 @@ diff --git a/wireless/daemon/src/factory_identity.rs b/wireless/daemon/src/facto
 diff --git a/wireless/daemon/src/lib.rs b/wireless/daemon/src/lib.rs
 --- a/wireless/daemon/src/lib.rs
 +++ b/wireless/daemon/src/lib.rs
-@@ -636,0 +637,4 @@
+@@ -634,6 +634,10 @@
+ ) -> io::Result<StartAction> {
+     while let Some((generation,frame))=receiver.try_outgoing() {
+         if tunnel.send_control(generation, frame.clone(), now_ms) {
 +            continue;
 +        }
 +        if let Some(id) = control::message_id(&frame).ok().filter(|&id| control::is_route_guidance_message(id)) {
 +            eprintln!("[iap2] holding back 0x{id:04X}: route guidance is not offered on link=rfcomm");
+             continue;
+         }
+         if link.generation()==Some(generation) && link.is_normal() { link.send_control(frame,now_ms)?; }
+@@ -1803,6 +1807,7 @@
+         )?;
+         let wired_active = receiver.is_wired_active();
+         let media_active = receiver.is_media_active();
++        wifi_ie::set_receiver_session_live(media_active || tunnel.generation().is_some());
+         let available = machine.as_ref().is_some_and(|m| m.wireless_available());
+         let standby_now = receiver.is_standby();
+         let waiting_for_bss = match bss_gate.poll(bss_ready, standby_now) {
 diff --git a/wireless/daemon/src/mfi.rs b/wireless/daemon/src/mfi.rs
 --- a/wireless/daemon/src/mfi.rs
 +++ b/wireless/daemon/src/mfi.rs
@@ -5954,6 +7434,192 @@ diff --git a/wireless/daemon/src/mfi.rs b/wireless/daemon/src/mfi.rs
 @@ -96 +98 @@
 -        if challenge.len() != DIGEST_SIZE {
 +        if !DIGEST_SIZES.contains(&challenge.len()) {
+diff --git a/wireless/daemon/src/si_control.rs b/wireless/daemon/src/si_control.rs
+--- a/wireless/daemon/src/si_control.rs
++++ b/wireless/daemon/src/si_control.rs
+@@ -15,7 +15,6 @@
+ const UPSERT: u8 = 3;
+ const ACTIVATE: u8 = 4;
+ const CANCEL: u8 = 5;
+-const REMOVE: u8 = 6;
+ const SET_POLICY: u8 = 9;
+ const FORGET_PEER: u8 = 12;
+ 
+@@ -433,8 +432,9 @@
+     }
+     fn begin(&mut self, generation: u32, peer: PeerIdentity) -> Result<(), (io::Error, bool)> {
+         // If SI respawned an unstarted child for a DIFFERENT peer, immediately
+-        // cancel+remove that stale binding so the new peer can be admitted on
+-        // the next retry instead of hitting SI_BUSY indefinitely.
++        // cancel that stale binding (without removing from SI's deviceList) so
++        // the new peer can be admitted on the next retry instead of hitting
++        // SI_BUSY indefinitely.
+         if let Some(stale) = self
+             .binding
+             .as_ref()
+@@ -451,17 +451,7 @@
+                     &stale.peer,
+                 )
+                 .is_ok();
+-            let removed = self
+-                .client
+-                .call(
+-                    REMOVE,
+-                    stale.epoch,
+-                    stale.link,
+-                    stale.session,
+-                    &stale.peer,
+-                )
+-                .is_ok();
+-            if cancelled || removed {
++            if cancelled {
+                 if let Some(current) = self.binding.as_mut() {
+                     current.awaiting_restart_start = false;
+                     current.draining = true;
+@@ -808,8 +798,10 @@
+                 && state.child != 0
+                 && state.child != binding.child
+             {
+-                // SI watchdog respawned a child after an earlier CANCEL without
+-                // REMOVE; escalate to CANCEL + REMOVE so SI stops respawning.
++                // SI watchdog raced to respawn a child before SI_CANCEL took
++                // effect; re-issue CANCEL (SI marks cancelling=1 so prepare()
++                // rejects further respawns without removing the phone from SI's
++                // deviceList, which would poison HMI TMDeviceControl Connecting).
+                 let cancelled = self
+                     .client
+                     .call(
+@@ -820,17 +812,7 @@
+                         &binding.peer,
+                     )
+                     .is_ok();
+-                let removed = self
+-                    .client
+-                    .call(
+-                        REMOVE,
+-                        binding.epoch,
+-                        binding.link,
+-                        binding.session,
+-                        &binding.peer,
+-                    )
+-                    .is_ok();
+-                if cancelled || removed {
++                if cancelled {
+                     self.binding.as_mut().unwrap().child = state.child;
+                 }
+             }
+@@ -857,19 +839,13 @@
+                 }
+                 // Any non-BUSY error (e.g., BAD_REQUEST when START never became
+                 // active, or ConnectionRefused if DIO is down) means there is no
+-                // live media session to preserve; proceed to CANCEL + REMOVE.
++                // live media session to preserve; proceed to CANCEL (without
++                // REMOVE so the phone stays in SI's deviceList across reconnect).
+                 Err(_) | Ok(()) => (),
+             }
+         }
+         self.client.call(
+             CANCEL,
+-            binding.epoch,
+-            binding.link,
+-            binding.session,
+-            &binding.peer,
+-        )?;
+-        self.client.call(
+-            REMOVE,
+             binding.epoch,
+             binding.link,
+             binding.session,
+@@ -973,17 +949,7 @@
+                         &binding.peer,
+                     )
+                     .is_ok();
+-                let removed = self
+-                    .client
+-                    .call(
+-                        REMOVE,
+-                        binding.epoch,
+-                        binding.link,
+-                        binding.session,
+-                        &binding.peer,
+-                    )
+-                    .is_ok();
+-                if cancelled || removed {
++                if cancelled {
+                     self.binding.as_mut().unwrap().child = state.child;
+                 }
+             }
+@@ -992,16 +958,9 @@
+         if binding.awaiting_restart_start && binding.ready_at.elapsed() >= self.restart_idle_wait {
+             // Check expiry BEFORE `state.child != binding.child` so a child
+             // crash-looping faster than the 2s heartbeat (or transiently at
+-            // child == 0 mid-respawn) cannot shadow the 12s CANCEL+REMOVE failsafe.
++            // child == 0 mid-respawn) cannot shadow the 12s CANCEL failsafe.
+             self.client.call(
+                 CANCEL,
+-                binding.epoch,
+-                binding.link,
+-                binding.session,
+-                &binding.peer,
+-            )?;
+-            self.client.call(
+-                REMOVE,
+                 binding.epoch,
+                 binding.link,
+                 binding.session,
+diff --git a/wireless/daemon/src/wifi_ie.rs b/wireless/daemon/src/wifi_ie.rs
+--- a/wireless/daemon/src/wifi_ie.rs
++++ b/wireless/daemon/src/wifi_ie.rs
+@@ -247,6 +247,13 @@
+ /// Tracks whether the active `uap0` Device IE currently advertises `0x8032`.
+ static APPLIED_INTERNET_IE: std::sync::atomic::AtomicBool =
+     std::sync::atomic::AtomicBool::new(false);
++/// A receiver session is live; published by the main loop for the opt-in BSS stop poll.
++static RECEIVER_SESSION_LIVE: std::sync::atomic::AtomicBool =
++    std::sync::atomic::AtomicBool::new(false);
++
++pub fn set_receiver_session_live(live: bool) {
++    RECEIVER_SESSION_LIVE.store(live, std::sync::atomic::Ordering::Release);
++}
+ 
+ /// Parse bare `0|1` (or `wifi_internet=0|1`) from the persistent cache file.
+ pub fn parse_wifi_internet_setting(text: &str) -> Option<bool> {
+@@ -622,6 +629,13 @@
+ /// when management ioctls are issued repeatedly during active AirPlay streaming.
+ pub(crate) fn bss_stop_monitor_enabled(value: Option<&str>) -> bool {
+     matches!(value.map(str::trim), Some("1" | "true" | "on"))
++}
++
++/// The stop poll never queries the radio while a session is live. It runs every 5 s (10 ticks) between sessions
++/// and on the first tick after one ends: a stopped AP ends the session about 10 s later, and the query must win
++/// the race against the next reconnect so no receiver starts while the MMI is asleep.
++pub(crate) fn bss_stop_poll_due(live: bool, was_live: bool, ticks: u64) -> bool {
++    !live && (was_live || ticks % 10 == 0)
+ }
+ 
+ #[cfg(target_os = "nto")]
+@@ -891,6 +905,7 @@
+     let mut internet_retry_failures: u8 = 0;
+     let mut internet_next_retry_tick: u64 = 0;
+     let poll_bss_stop = bss_stop_monitor_enabled(std::env::var("CP_BSS_MONITOR").ok().as_deref());
++    let mut was_live = false;
+     let mut ticks: u64 = 0;
+     while active.load(Ordering::Acquire) {
+         std::thread::sleep(std::time::Duration::from_millis(500));
+@@ -1016,7 +1031,12 @@
+         }
+         if let Some(ready_flag) = bss_ready
+             && poll_bss_stop
+-            && ticks % 10 == 0
++            && {
++                let live = RECEIVER_SESSION_LIVE.load(Ordering::Acquire);
++                let due = bss_stop_poll_due(live, was_live, ticks);
++                was_live = live;
++                due
++            }
+         {
+             match query_bss_started_on_qnx(&cfg.binary) {
+                 Ok(BssStatus::Stopped) => {
 diff --git a/wireless/daemon/vendor/iap2-csm/src/messages/identification.rs b/wireless/daemon/vendor/iap2-csm/src/messages/identification.rs
 --- a/wireless/daemon/vendor/iap2-csm/src/messages/identification.rs
 +++ b/wireless/daemon/vendor/iap2-csm/src/messages/identification.rs
@@ -6015,6 +7681,96 @@ diff --git a/wireless/graft/build_universal_blob.py b/wireless/graft/build_unive
 +            'clang', *ARM_CFLAGS,
 @@ -132,0 +138 @@
 +        (OUT_DIR / 'btstack_graft.elf').write_bytes(raw)
+diff --git a/wireless/graft/graft.c b/wireless/graft/graft.c
+--- a/wireless/graft/graft.c
++++ b/wireless/graft/graft.c
+@@ -18,6 +18,10 @@
+ #define FRAME_CONNECT_CANCEL 5u
+ #define FRAME_CONNECT_READY 6u
+ #define POLL_FAILURES 0x1060u /* QNX 6.5 POLLNVAL | POLLHUP | POLLERR */
++/* An RFCOMM send the SDK has not completed after this long ends its link; with no disconnect event this much later,
++ * the link is forced idle. A live link completes a send in milliseconds. */
++#define TX_STALL_SECONDS 8u
++#define STALL_FORCE_SECONDS 5u
+ /* Lifecycle diagnostics: a callback-side ring drained by the worker, and a
+  * line budget per time window. Data and transmit-complete events never log. */
+ #define DIAG_SLOTS 16u
+@@ -800,6 +804,8 @@
+     u32 out_offset = 0, out_length = 0;
+     u32 in_used = 0, in_need = 8;
+     u32 tx_length = 0, tx_offset = 0, tx_generation = 0;
++    /* When the send in flight began (monotonic seconds, 0 none) and when its stall disconnect was requested. */
++    u32 tx_started = 0, stall_disconnect_at = 0;
+     u32 snapshot_generation = 0;
+     u8 snapshot_peer[6];
+     u8 snapshot_peer_valid = 0;
+@@ -915,6 +921,57 @@
+ #endif
+         }
+ 
++        /* A send the SDK never completes (no event 6) keeps tx_busy set, and with it the worker neither reads the
++         * daemon nor sees it go away: the link and every later daemon stayed wedged until btstack restarted (MU1340,
++         * after the MMI stopped its hotspot mid-session: the phone took the next outbound link but never its data).
++         * End that generation; event 4 clears tx_busy, and the daemon hears the link go and reconnects. */
++        if (__atomic_load_n(&s->tx_busy, __ATOMIC_ACQUIRE) && tx_started) {
++            u32 now = monotonic_seconds();
++            if (now && !stall_disconnect_at && now - tx_started >= TX_STALL_SECONDS) {
++                stall_disconnect_at = now;
++                if (diag_allow(&budget))
++                    (void)SLOGF(SLOG_CODE, SLOG_WARNING,
++                                "[cp-graft] rfcomm send stalled %us gen=%u; disconnecting",
++                                now - tx_started, tx_generation);
++                disconnect_generation(s, tx_generation, &budget);
++            } else if (now && stall_disconnect_at && now - stall_disconnect_at >= STALL_FORCE_SECONDS) {
++                /* No event 4 either: as for a lost daemon, idle the link (outbound storage stays reserved for the
++                 * SDK) and tell the daemon the generation ended. */
++                SDK_LOCK();
++                guard_lock(s);
++                int linked = s->connected && s->generation == tx_generation;
++                int was_outbound = linked && s->active == &s->client;
++                if (linked) {
++                    if (was_outbound)
++                        s->dial_phase = DIAL_OPEN;
++                    s->active = 0;
++                    s->connected = 0;
++                    s->peer_valid = 0;
++                    ++s->generation;
++                    if (!queue_push(s, FRAME_DISCONNECTED, tx_generation, 0, 0))
++                        __atomic_store_n(&s->overflow, 1u, __ATOMIC_RELEASE);
++                }
++                __atomic_store_n(&s->tx_busy, 0u, __ATOMIC_RELEASE);
++                guard_unlock(s);
++                if (was_outbound && s->dial_held) {
++                    s->dial_held = 0;
++                    (void)CMGR_REMOVE_LINK(&s->dial_cmgr);
++                }
++                if (linked)
++                    graft_release_acl(s);
++                SDK_UNLOCK();
++                if (diag_allow(&budget))
++                    (void)SLOGF(SLOG_CODE, SLOG_WARNING,
++                                "[cp-graft] stalled rfcomm gen=%u: no disconnect event in %us; forced idle",
++                                tx_generation, (u32)STALL_FORCE_SECONDS);
++                tx_started = stall_disconnect_at = 0;
++                tx_length = tx_offset = 0;
++                in_used = 0; in_need = 8;
++            }
++        } else {
++            tx_started = stall_disconnect_at = 0;
++        }
++
+         /* A daemon frame is a byte stream, not one RFCOMM packet. The peer's
+          * payload limit can be smaller than our requested 5035-byte MTU.
+          * Keep the frame intact and reuse the SDK packet only after event 6. */
+@@ -952,6 +1009,8 @@
+                 *(u8 **)(s->tx_packet.bytes + 8) = s->tx_data;
+                 *(u16 *)(s->tx_packet.bytes + 12) = (u16)part;
+                 __atomic_store_n(&s->tx_busy, 1u, __ATOMIC_RELEASE);
++                tx_started = monotonic_seconds();
++                stall_disconnect_at = 0;
+ #ifdef MHI2Q_GRAFT_QEMU_IAP2_MARKER
+                 if (part < tx_length) {
+                     __atomic_fetch_or(QEMU_REPLY_FLAGS, 4u, __ATOMIC_RELEASE);
 diff --git a/wireless/integration/build_owner_offline.py b/wireless/integration/build_owner_offline.py
 --- a/wireless/integration/build_owner_offline.py
 +++ b/wireless/integration/build_owner_offline.py
@@ -7070,7 +8826,7 @@ diff --git a/wireless/receiver_bridge/dio_symbols.h b/wireless/receiver_bridge/d
 diff --git a/wireless/receiver_bridge/now_playing.c b/wireless/receiver_bridge/now_playing.c
 --- a/wireless/receiver_bridge/now_playing.c
 +++ b/wireless/receiver_bridge/now_playing.c
-@@ -1,3 +1,9 @@
+@@ -1,6 +1,12 @@
 -/* MU1316 native client-event queue. Capture only on a native lifecycle
 - * callback; the IPC worker uses an immutable value copy of its registration.
 - * Native helpers copy Unicode fields and transfer event ownership to mediator.
@@ -7083,7 +8839,21 @@ diff --git a/wireless/receiver_bridge/now_playing.c b/wireless/receiver_bridge/n
 + *    from the exported CCommIAP2ClientTypes setters) and the native sender
 + *    posts it. Natively the same events come from the mm-ipod PPS reader.
 + * Both route by the CIAP2ClientEventListener(manager+8) token, never broadcast.
-@@ -40,0 +47,74 @@
+  */
+ #include "now_playing.h"
+ #include "dio_symbols.h"
+@@ -11,6 +17,7 @@
+ static uint32_t registration[6];
+ static int ready;
+ static struct np_update retained;
++static uint64_t retained_item;
+ int now_playing_capture(void *manager) {
+     const struct dio_symbols *syms=dio_symbols();
+     if(!syms)return 0;
+@@ -38,6 +45,80 @@
+     if(published)fputs("[dio-si] native Now Playing listener captured\n",stderr);
+     return 1;
+ }
 +typedef void (*np_set_fn)(void *,const char *,int,unsigned,int);
 +/* MU1340: a proxy-shaped value (target +8, token +0x10, pending track
 + * event +0x18, pending playback event +0x1c) on the caller's stack. */
@@ -7158,16 +8928,53 @@ diff --git a/wireless/receiver_bridge/now_playing.c b/wireless/receiver_bridge/n
 +        result=((int (*)(void *,unsigned))(uintptr_t)syms->np_elapsed)(registration,update->number[NP_ELAPSED])!=0;
 +    return result;
 +}
-@@ -50,5 +130,3 @@
+ int now_playing_submit(const uint8_t *frame,size_t length) {
+     struct np_update update;
+     if(np_decode_live(frame,length,&update)) {
+@@ -47,63 +128,28 @@
+                 length>3?frame[3]:0,length>4?frame[4]:0,length>5?frame[5]:0);
+         return -1;
+     }
 -    typedef void (*ctor_fn)(void *);
 -    typedef void (*set_fn)(void *,const char *,int,unsigned,int);
 -    ctor_fn ctor=(ctor_fn)dlsym(RTLD_DEFAULT,"_ZN4util14UnicodeString8C1Ev");
 -    ctor_fn destroy=(ctor_fn)dlsym(RTLD_DEFAULT,"_ZN4util14UnicodeString8D1Ev");
 -    set_fn set_string=(set_fn)dlsym(RTLD_DEFAULT,"_ZN4util14UnicodeString89setStringEPKcNS_20UnicodeString_common8EncodingEjb");
++    int has_item=0,has_file=0;
++    uint64_t item=0;
++    np_frame_meta(frame,length,&has_item,&item,&has_file);
 +    np_ctor_fn ctor=(np_ctor_fn)dlsym(RTLD_DEFAULT,"_ZN4util14UnicodeString8C1Ev");
 +    np_ctor_fn destroy=(np_ctor_fn)dlsym(RTLD_DEFAULT,"_ZN4util14UnicodeString8D1Ev");
 +    np_set_fn set_string=(np_set_fn)dlsym(RTLD_DEFAULT,"_ZN4util14UnicodeString89setStringEPKcNS_20UnicodeString_common8EncodingEjb");
-@@ -75,31 +153,3 @@
+     const struct dio_symbols *syms=dio_symbols();
+     if(!ctor||!destroy||!set_string||!syms)return 0;
+     pthread_mutex_lock(&lock);
+     if(!ready){pthread_mutex_unlock(&lock);return 0;}
+-    struct np_update next=retained;
++    struct np_update next;
++    uint64_t next_item=0;
+     const unsigned track_mask=(1u<<NP_STATUS)-1;
+     const unsigned playback_mask=(1u<<NP_STATUS)|(1u<<NP_SHUFFLE)|(1u<<NP_REPEAT)|(1u<<NP_APP);
+-    /* When a new track title arrives, drop stale album/artist/duration from the
+-     * previous song; otherwise preserve retained track fields across partial
+-     * 0x5001 updates (e.g. duration-only or artwork-ID packets) so DSI never
+-     * receives empty title/artist and breaks CoverArt.matches(). */
+-    if((update.mask&(1u<<NP_TITLE)) &&
+-       (!(retained.mask&(1u<<NP_TITLE)) || strcmp(update.text[NP_TITLE],retained.text[NP_TITLE])!=0)) {
+-        next.mask&=~track_mask;
+-        for(unsigned i=0;i<NP_STATUS;++i){next.number[i]=0;next.text[i][0]=0;}
++    np_merge_update(&next,&retained,&update,&next_item,retained_item,has_item,item,has_file);
++    int result=syms->layout==MHI2Q_DIO_LAYOUT_IAP2CLIENT ?
++        submit_proxy(syms,&update,&next,set_string,track_mask,playback_mask) :
++        submit_info(syms,&update,&next,ctor,destroy,set_string,track_mask,playback_mask);
++    if(result) {
++        retained=next;
++        retained_item=next_item;
+     }
+-    for(unsigned i=0;i<NP_FIELDS;++i)if(update.mask&(1u<<i)) {
+-        next.mask|=1u<<i;next.number[i]=update.number[i];
+-        memcpy(next.text[i],update.text[i],sizeof(next.text[i]));
+-    }
 -    int result=1;
 -    if(update.mask&track_mask) {
 -        union {uint64_t alignment;unsigned char bytes[228];} info;
@@ -7199,9 +9006,91 @@ diff --git a/wireless/receiver_bridge/now_playing.c b/wireless/receiver_bridge/n
 -    }
 -    if(result && (update.mask&(1u<<NP_ELAPSED)))
 -        result=((int (*)(void *,unsigned))(uintptr_t)syms->np_elapsed)(registration,update.number[NP_ELAPSED])!=0;
-+    int result=syms->layout==MHI2Q_DIO_LAYOUT_IAP2CLIENT ?
-+        submit_proxy(syms,&update,&next,set_string,track_mask,playback_mask) :
-+        submit_info(syms,&update,&next,ctor,destroy,set_string,track_mask,playback_mask);
+-    if(result)retained=next;
+     pthread_mutex_unlock(&lock);
+     if(result)fputs("[dio-si] Now Playing queued through native listener\n",stderr);
+     return result;
+diff --git a/wireless/receiver_bridge/now_playing.h b/wireless/receiver_bridge/now_playing.h
+--- a/wireless/receiver_bridge/now_playing.h
++++ b/wireless/receiver_bridge/now_playing.h
+@@ -158,6 +158,77 @@
+     }
+     *out=next;return 0;
+ }
++/* Extract Group 0 PersistentIdentifier (TLV 0) and ArtworkFileTransferIdentifier
++ * presence (TLV 26) so track-transition merging matches coverart_hook.c. */
++static inline void np_frame_meta(const uint8_t *frame,size_t length,
++                                 int *has_item,uint64_t *item,int *has_file) {
++    *has_item=0;*item=0;*has_file=0;
++    if(!frame||length<6||length>NP_FRAME_MAX||memcmp(frame,"@@",2)||
++       np_be16(frame+2)!=length||np_be16(frame+4)!=0x5001)return;
++    for(size_t pos=6;pos+4<=length;) {
++        size_t n=np_be16(frame+pos);unsigned group=np_be16(frame+pos+2);
++        if(n<4||n>length-pos)return;
++        if(group==0) {
++            for(size_t at=pos+4;at+4<=pos+n;) {
++                size_t size=np_be16(frame+at);unsigned id=np_be16(frame+at+2);
++                if(size<4||size>pos+n-at)return;
++                if(id==0&&size==12) {
++                    uint64_t v=0;
++                    for(unsigned i=0;i<8;++i)v=(v<<8)|frame[at+4+i];
++                    *has_item=1;*item=v;
++                } else if(id==26) {
++                    *has_file=1;
++                }
++                at+=size;
++            }
++        }
++        pos+=n;
++    }
++}
++/* Merge a partial 0x5001 update into the retained Now Playing state.
++ * Clears stale track fields (artist/album/duration/genre/composer) on a genuine
++ * new track title, while preserving them across mid-track live lyric updates
++ * (title-only / same-artist deltas without TLV 26) and same-PersistentID updates,
++ * matching stock wired dio_manager and coverart_hook.c. */
++static inline void np_merge_update(struct np_update *next,
++                                   const struct np_update *retained,
++                                   const struct np_update *update,
++                                   uint64_t *next_item,
++                                   uint64_t retained_item,
++                                   int has_item,uint64_t item,int has_file) {
++    const unsigned track_mask=(1u<<NP_STATUS)-1;
++    *next=*retained;
++    *next_item=retained_item;
++    int same_id=has_item&&item!=0&&item==retained_item;
++    int item_changed=!same_id&&has_item&&retained_item!=0&&item!=retained_item;
++    int has_title=(update->mask&(1u<<NP_TITLE))!=0;
++    int had_title=(retained->mask&(1u<<NP_TITLE))!=0&&retained->text[NP_TITLE][0]!=0;
++    int title_changed=has_title&&(!had_title||strcmp(update->text[NP_TITLE],retained->text[NP_TITLE])!=0);
++    const char *ret_artist=(retained->mask&(1u<<NP_ARTIST))?retained->text[NP_ARTIST]:"";
++    const char *ret_album=(retained->mask&(1u<<NP_ALBUM))?retained->text[NP_ALBUM]:"";
++    int had_duration=(retained->mask&(1u<<NP_DURATION))!=0&&retained->number[NP_DURATION]!=0;
++    int has_track_anchor=ret_artist[0]!=0||ret_album[0]!=0||had_duration;
++    int artist_differs=(update->mask&(1u<<NP_ARTIST))&&strcmp(update->text[NP_ARTIST],ret_artist)!=0;
++    int album_differs=(update->mask&(1u<<NP_ALBUM))&&strcmp(update->text[NP_ALBUM],ret_album)!=0;
++    int duration_differs=(update->mask&(1u<<NP_DURATION))&&had_duration&&
++                         update->number[NP_DURATION]!=retained->number[NP_DURATION];
++    int is_lyric_update=!same_id&&!item_changed&&had_title&&title_changed&&
++                        update->text[NP_TITLE][0]!=0&&!has_file&&has_track_anchor&&
++                        !artist_differs&&!album_differs&&!duration_differs;
++    int empty_title=has_title&&update->text[NP_TITLE][0]==0;
++    if(empty_title||(title_changed&&!same_id&&!is_lyric_update)) {
++        next->mask&=~track_mask;
++        for(unsigned i=0;i<NP_STATUS;++i){next->number[i]=0;next->text[i][0]=0;}
++        *next_item=0;
++    } else if(item_changed) {
++        *next_item=0;
++    }
++    if(has_item)*next_item=item;
++    for(unsigned i=0;i<NP_FIELDS;++i)if(update->mask&(1u<<i)) {
++        next->mask|=1u<<i;next->number[i]=update->number[i];
++        memcpy(next->text[i],update->text[i],sizeof(next->text[i]));
++    }
++}
+ int now_playing_capture(void *manager);
+ int now_playing_submit(const uint8_t *frame,size_t length);
+ #endif
 diff --git a/wireless/receiver_bridge/property_handoff.c b/wireless/receiver_bridge/property_handoff.c
 --- a/wireless/receiver_bridge/property_handoff.c
 +++ b/wireless/receiver_bridge/property_handoff.c
@@ -7400,6 +9289,157 @@ diff --git a/wireless/si/build_si_adapter.sh b/wireless/si/build_si_adapter.sh
 -           "abi_version": 3 if sys.argv[4] == "1" else 1,
 +           "abi_version": (4 if sys.argv[5] == "mu1340" else 3) if sys.argv[4] == "1" else 1,
 +           "layout": sys.argv[5],
+diff --git a/wireless/si/si_controller.c b/wireless/si/si_controller.c
+--- a/wireless/si/si_controller.c
++++ b/wireless/si/si_controller.c
+@@ -12,7 +12,7 @@
+     char key[SI_PHONE_KEY_SIZE], name[SI_PHONE_NAME_SIZE];
+     uint32_t id, daemon, link, session, child;
+     uint32_t state_sequence;
+-    int present, removing, media_cancelled;
++    int present, removing, cancelling, media_cancelled;
+     uint64_t seen_ms;
+ };
+ struct transaction {
+@@ -260,7 +260,7 @@
+     }
+     if (active && state.app==-1 && !alive) {
+         control.last_wireless_device = active->id;
+-        active->child=0; control.active=0;
++        active->child=0; active->cancelling=0; control.active=0;
+         control.last_wireless_end_ms=t_now;
+         if (control.manual_switch_pending) {
+             if (phone_live(phone_by_id(control.manual_switch_pending))) {
+@@ -268,6 +268,12 @@
+             }
+             control.manual_switch_pending = 0;
+             control.manual_switch_deadline_ms = 0;
++        }
++    }
++    for (unsigned i=0;i<SI_CONTROL_PHONES;++i) {
++        struct phone *p=&control.phones[i];
++        if (p->cancelling && p->id!=control.active && (state.app==-1 || p->id!=state.device)) {
++            p->cancelling=0;
+         }
+     }
+     /* Bound a hung wired DIO child so it cannot permanently block wireless admission. */
+@@ -290,7 +296,7 @@
+         if(active && !active->media_cancelled && t.epoch==control.epoch && t.device==control.active &&
+            t.session==active->session && t.link==active->link && t.child==active->child &&
+            state.app==0 && state.device==active->id) {
+-            active->media_cancelled=1;media_cancel=active->id;
++            active->media_cancelled=1;active->cancelling=1;media_cancel=active->id;
+         }
+     }
+     uint32_t wired=0, app=0, handover=0;
+@@ -308,6 +314,7 @@
+                 control.generation<UINT32_MAX) {
+                 hp->session=++control.generation;
+                 hp->media_cancelled=0;
++                hp->cancelling=0;
+                 hp->seen_ms=now_ms();
+                 control.active=hp->id;
+                 control.had_session=1;
+@@ -393,7 +400,8 @@
+             if (!control.phones[i].key[0]) { p=&control.phones[i]; break; }
+         }
+         if (!p) result=SI_BUSY;
+-        else if (p->removing || (control.active==p->id && p->daemon &&
++        else if (p->removing || (control.active==p->id && p->cancelling) ||
++                 (control.active==p->id && p->daemon &&
+                  (p->daemon!=r.daemon_epoch || p->link!=r.link_generation) &&
+                  (r.session_generation!=p->session || r.link_generation!=p->link))) result=SI_BUSY;
+         else if (p->daemon==r.daemon_epoch && p->link>r.link_generation) result=SI_STALE;
+@@ -409,6 +417,7 @@
+     int manual = ((r.flags & SI_FLAG_MANUAL) != 0) || manual_window;
+     if (result==SI_OK && r.operation==SI_ACTIVATE) {
+         if (!p->present || p->removing || control.wired_pending || control.wired_draining) result=SI_UNAVAILABLE;
++        else if (p->cancelling) result=SI_BUSY;
+         else if (!control.policy.wireless_enabled) result=SI_DENIED;
+         else if (!manual && !control.policy.auto_connect) result=SI_DENIED;
+         else if (!manual && si_policy_is_refused(&control.policy, p->key)) result=SI_DENIED;
+@@ -424,6 +433,7 @@
+                 control.manual_switch_deadline_ms = 0;
+                 control.handover_pending = id;
+                 handover_cancel = control.active;
++                { struct phone *old_p = phone_by_id(handover_cancel); if (old_p) old_p->cancelling = 1; }
+             } else {
+                 result=SI_BUSY;
+             }
+@@ -443,7 +453,7 @@
+             }
+             control.manual_switch_pending = 0;
+             control.manual_switch_deadline_ms = 0;
+-            p->session=++control.generation; p->media_cancelled=0; control.active=id;
++            p->session=++control.generation; p->media_cancelled=0; p->cancelling=0; control.active=id;
+         }
+     }
+     if (result==SI_OK && p && (r.operation==SI_CANCEL || r.operation==SI_REMOVE_PHONE || r.operation==SI_DETACH_PEER) &&
+@@ -486,6 +496,11 @@
+             }
+             break;
+         case SI_CANCEL:
++            pthread_mutex_lock(&lock);
++            if (already || control.active==id) p->cancelling=1;
++            pthread_mutex_unlock(&lock);
++            if (already) result=control.ops.cancel(ctx,id);
++            break;
+         case SI_REMOVE_PHONE:
+         case SI_DETACH_PEER:
+             if (r.operation==SI_DETACH_PEER && already &&
+@@ -494,11 +509,11 @@
+                 break;
+             }
+             if (already) {
+-                if (r.operation!=SI_CANCEL) { pthread_mutex_lock(&lock); p->removing=1; pthread_mutex_unlock(&lock); }
++                pthread_mutex_lock(&lock); p->removing=1; pthread_mutex_unlock(&lock);
+                 result=control.ops.cancel(ctx,id);
+-            } else if (r.operation!=SI_CANCEL) {
++            } else {
+                 result=control.ops.remove(ctx,id);
+-                if (result==SI_OK) { pthread_mutex_lock(&lock); p->present=0; pthread_mutex_unlock(&lock); }
++                if (result==SI_OK) { pthread_mutex_lock(&lock); p->present=0; p->cancelling=0; pthread_mutex_unlock(&lock); }
+             }
+             break;
+         case SI_FORGET_PEER:
+@@ -534,7 +549,7 @@
+ }
+ int si_control_prepare(uint32_t id) {
+     pthread_mutex_lock(&lock); struct phone *p=phone_by_id(id);
+-    int yes=p && p->present && !p->removing && !control.wired_pending &&
++    int yes=p && p->present && !p->removing && !p->cancelling && !control.wired_pending &&
+         now_ms()-p->seen_ms<30000 && control.active==id && p->session;
+     pthread_mutex_unlock(&lock); return yes;
+ }
+@@ -593,6 +608,7 @@
+     uint32_t cancel_old = 0;
+     if (switch_active) {
+         cancel_old = control.active;
++        { struct phone *old_p = phone_by_id(cancel_old); if (old_p) old_p->cancelling = 1; }
+         control.manual_switch_pending = id;
+         control.manual_switch_deadline_ms = t + 15000ULL;
+     }
+@@ -640,14 +656,18 @@
+     }
+     /* Allowed USB always preempts active Wireless cleanly via serial handover. */
+     int preempt = current && current!=device && is_wired;
+-    if (preempt && !control.wired_pending) { control.wired_pending=device; control.wired_app=app; }
++    if (preempt) {
++        if (!control.wired_pending) { control.wired_pending=device; control.wired_app=app; }
++        struct phone *old_p = phone_by_id(current);
++        if (old_p) old_p->cancelling = 1;
++    }
+     pthread_mutex_unlock(&lock);
+     if (preempt) (void)control.ops.cancel(ctx,current);
+     return preempt;
+ }
+ int si_control_child(uint32_t *session, uint32_t *link) {
+     pthread_mutex_lock(&lock); struct phone *p=phone_by_id(control.active);
+-    int yes=p && p->present && !p->removing && !control.wired_pending;
++    int yes=p && p->present && !p->removing && !p->cancelling && !control.wired_pending;
+     if (yes) { *session=p->session; *link=p->link; }
+     pthread_mutex_unlock(&lock); return yes;
+ }
 diff --git a/wireless/si/si_layout.h b/wireless/si/si_layout.h
 new file mode 100644
 --- /dev/null
